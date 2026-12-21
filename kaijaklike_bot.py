@@ -3667,6 +3667,20 @@ def _is_provider_balance_error(msg):
     return any(k in s for k in keys)
 
 
+def _smm_provider_balance_low(pid, slug, qty):
+    """ផ្ទៀងផ្ទាត់ balance panel ដោយផ្ទាល់ (មិនពឹងលើអត្ថបទ error)។ True បើ balance ≤ 0 ឬតិចជាងតម្លៃដើម order។
+    ប្រើពេល panel ឆ្លើយ error ដែលមើលមិនដឹងថាអស់លុយ (អត្ថបទផ្សេង / មិនមែន JSON) ដើម្បីនៅតែ queue order។"""
+    try:
+        b_ = float(str(_smm_api_balance(pid)[0]).replace(",", ""))
+    except Exception:
+        return False
+    try:
+        cost = float(_smm_cost_for_order(slug, qty))
+    except Exception:
+        cost = 0.0
+    return b_ <= 0 or (cost > 0 and b_ + 1e-9 < cost)
+
+
 _smm_queue_lock = threading.Lock()   # watcher ពីរ thread មិនដាក់ order តែមួយពីរដង
 SMM_QUEUE_POLL_INTERVAL = int(os.getenv("SMM_QUEUE_POLL_INTERVAL", "30") or 30)
 SMM_QUEUE_MAX_OTHER_ERRORS = 3       # error មិនមែនអស់លុយ ជាប់គ្នា ៣ដង → សងលុយ user
@@ -13645,7 +13659,13 @@ def handle_msg(message):
         # Panel អស់លុយ → ទុក order (user បង់រួច) queue រង់ចាំ auto-submit
         # Error ផ្សេង → សងលុយ user ភ្លាម
         if api_failed:
-            if _is_provider_balance_error(api_err_msg):
+            _bal_err = _is_provider_balance_error(api_err_msg)
+            if (not _bal_err and not s.get("manual") and order_pid and _prov_ready(_prov)
+                    and _prov.get("enabled", True) and _smm_provider_balance_low(order_pid, slug, qty)):
+                # Panel ឆ្លើយ error ដែលមិនស្គាល់ — តែ balance ពិតជាអស់ → នៅតែ queue (មិនបដិសេធ user)
+                _bal_err = True
+                api_err_msg = f"{api_err_msg} [panel balance low]"
+            if _bal_err:
                 oid = _make_order_id()
                 order_rec = {
                     "uid": uid_str, "slug": slug, "label": s.get("label", slug),
