@@ -3653,20 +3653,76 @@ def _smm_sync_refill(oid):
 
 
 def _is_provider_balance_error(msg):
-    """True បើ SMM panel អស់លុយ / លុយមិនគ្រប់ — គួរ queue order ទុក auto-retry។"""
-    s = str(msg or "").lower()
+    """True បើ SMM panel អស់លុយ / លុយមិនគ្រប់ — គួរ queue order ទុក auto-retry។
+    Panel ផ្សេងៗផ្ញើ error ខុសគ្នា ("Not enough funds", "neworder.error.not_enough_funds",
+    "Insufficient balance", "low_balance"…) ដូច្នេះ normalize _ . - ជាដកឃ្លាមុនប្រៀបធៀប។"""
+    import re as _re
+    s = _re.sub(r"[_.\-]+", " ", str(msg or "").lower())
+    s = _re.sub(r"\s+", " ", s)
     keys = (
-        "insufficient", "not enough", "no balance", "low balance",
-        "balance is not enough", "not enough funds", "not enough money",
-        "out of balance", "zero balance", "balance too low",
-        "no funds", "អស់លុយ", "លុយមិនគ្រប់", "សមតុល្យមិនគ្រប់",
+        "insufficient", "not enough", "no balance", "low balance", "balance low",
+        "balance is low", "balance too low", "balance is not enough", "out of balance",
+        "zero balance", "no funds", "low funds", "not enough funds", "not enough money",
+        "add funds", "top up", "topup", "recharge", "unpaid balance",
+        "អស់លុយ", "លុយមិនគ្រប់", "សមតុល្យមិនគ្រប់",
     )
     return any(k in s for k in keys)
+
+
+_smm_queue_lock = threading.Lock()   # watcher ពីរ thread មិនដាក់ order តែមួយពីរដង
+SMM_QUEUE_POLL_INTERVAL = int(os.getenv("SMM_QUEUE_POLL_INTERVAL", "30") or 30)
+SMM_QUEUE_MAX_OTHER_ERRORS = 3       # error មិនមែនអស់លុយ ជាប់គ្នា ៣ដង → សងលុយ user
+
+
+def _smm_queue_fail_refund(oid, err):
+    """Order ក្នុង queue ត្រូវបដិសេធដោយ panel ដោយមូលហេតុផ្សេងពីអស់លុយ (link ខុស, service បិទ…)
+    → សងលុយ user ម្តង (guard double-refund) ហើយជូនដំណឹង។"""
+    o = smm_orders.get(oid)
+    if not o or o.get("refunded"):
+        return
+    price = float(o.get("price", 0) or 0)
+    try:
+        uid = int(o.get("uid"))
+    except Exception:
+        uid = None
+    if uid is not None and price > 0:
+        add_bal(uid, price)
+    o["refunded"] = price
+    o["status"] = "canceled"
+    o["api_queued"] = False
+    o["api_last_error"] = str(err)[:300]
+    _save(SMM_ORD_FILE, smm_orders)
+    logger.info(f"[api_queue] refunded {oid} ${price:.2f}: {err}")
+    try:
+        if uid is not None:
+            bot.send_message(
+                uid,
+                "\n".join([
+                    "❌ <b>Order មិនអាចដំណើរការបាន</b>",
+                    f"🆔 <code>{oid}</code>",
+                    f"📊 {o.get('label', o.get('slug'))}",
+                    f"⚠️ <i>{str(err)[:200]}</i>",
+                    f"💰 លុយត្រូវបានសងវិញ: <b>${price:.2f}</b>",
+                    f"💳 Balance: <b>${bal(uid):.2f}</b>",
+                ]),
+                parse_mode="HTML",
+            )
+    except Exception as _e:
+        logger.debug(f"[api_queue refund notify] {_e}")
+    try:
+        onotify(f"⚠️ <b>Queue order បដិសេធ (Auto-Refunded)</b>\n🆔 <code>{oid}</code>\n⚠️ {str(err)[:200]}")
+    except Exception:
+        pass
 
 
 def _smm_try_submit_queued(oid):
     """ព្យាយាមដាក់ order ដែល queue ទុក (API អស់លុយមុន) ទៅ SMM panel ម្តងទៀត។
     ត្រឡប់ True បើបាន api_order_id ហើយ។"""
+    with _smm_queue_lock:
+        return _smm_try_submit_queued_locked(oid)
+
+
+def _smm_try_submit_queued_locked(oid):
     o = smm_orders.get(oid)
     if not o or not isinstance(o, dict):
         return False
@@ -3702,6 +3758,14 @@ def _smm_try_submit_queued(oid):
         err = (str(res.get("error")) if isinstance(res, dict) and res.get("error") else "retry failed")
         o["api_last_error"] = err
         o["api_retry_ts"] = int(time.time())
+        if isinstance(res, dict) and res.get("error") and not _is_provider_balance_error(err):
+            # Panel ឆ្លើយ error ពិត (មិនមែនអស់លុយ) → រាប់ ៣ដងជាប់គ្នា ទើបសងលុយ
+            o["api_fail_count"] = int(o.get("api_fail_count", 0) or 0) + 1
+            _save(SMM_ORD_FILE, smm_orders)
+            if o["api_fail_count"] >= SMM_QUEUE_MAX_OTHER_ERRORS:
+                _smm_queue_fail_refund(oid, err)
+            return False
+        o["api_fail_count"] = 0   # អស់លុយ ឬ network — ត្រូវ retry ជាបន្ត
         _save(SMM_ORD_FILE, smm_orders)
         return False
     api_oid = str(res.get("order", ""))
@@ -3735,6 +3799,55 @@ def _smm_try_submit_queued(oid):
     except Exception:
         pass
     return True
+
+
+def _smm_queue_cycle():
+    """ឆែក order ដែល queue ទុក (panel អស់លុយ) តាមលំដាប់ចាស់→ថ្មី។ ឆែក balance panel ម្តង/provider
+    ហើយដាក់តែ order ដែល balance គ្រប់ — order ដែលមិនទាន់គ្រប់ ត្រូវរង់ចាំ cycle បន្ទាប់។"""
+    queued = [
+        (oid, o) for oid, o in list(smm_orders.items())
+        if isinstance(o, dict) and o.get("api_queued") and not o.get("api_order_id")
+        and str(o.get("status") or "").lower() in ("pending", "queued")
+    ]
+    if not queued:
+        return 0
+    queued.sort(key=lambda x: x[1].get("ts", 0))
+    balances = {}
+    done = 0
+    for oid, o in queued:
+        slug = o.get("slug")
+        s_ = smm_services.get(slug) if slug else None
+        pid = _prov_pid_of_order(o)
+        if pid not in balances:
+            try:
+                balances[pid] = float(str(_smm_api_balance(pid)[0]).replace(",", ""))
+            except Exception:
+                balances[pid] = None     # មិនដឹង balance → ទុកឲ្យ panel ឆ្លើយខ្លួនឯង
+        b_ = balances[pid]
+        try:
+            cost = float(_smm_cost_for_order(slug, o.get("qty") or 0)) if s_ else 0.0
+        except Exception:
+            cost = 0.0
+        if b_ is not None and (b_ <= 0 or (cost > 0 and b_ + 1e-9 < cost)):
+            continue
+        if _smm_try_submit_queued(oid):
+            done += 1
+            if b_ is not None:
+                balances[pid] = b_ - cost
+    return done
+
+
+def _smm_queue_watcher():
+    """Thread លឿន (default ៣០វិ) — ពេល admin ដាក់លុយ panel វិញ order ដែល queue ទុកនឹងចេញស្វ័យប្រវត្តិ
+    ក្នុងរយៈពេលខ្លី (មិនចាំ watcher ៣នាទី)។"""
+    while True:
+        try:
+            time.sleep(max(10, SMM_QUEUE_POLL_INTERVAL))
+            n = _smm_queue_cycle()
+            if n:
+                logger.info(f"[api_queue] cycle submitted {n} order(s)")
+        except Exception as e:
+            logger.error(f"[api_queue watcher] {e}")
 
 
 def _smm_order_watcher():
@@ -14826,6 +14939,7 @@ if __name__ == "__main__":
     threading.Thread(target=run_flask, daemon=True).start()
     threading.Thread(target=_self_ping, daemon=True).start()
     threading.Thread(target=_smm_order_watcher, daemon=True).start()
+    threading.Thread(target=_smm_queue_watcher, daemon=True).start()
     threading.Thread(target=_daily_report_scheduler, daemon=True).start()
     threading.Thread(target=_disk_watchdog, daemon=True).start()
     threading.Thread(target=_auto_backup_scheduler, daemon=True).start()
