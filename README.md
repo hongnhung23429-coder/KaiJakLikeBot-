@@ -26,6 +26,7 @@ Admin → **⚙️ កំណត់ SMM API**
 - **➕ បន្ថែម SMM** → ជ្រើស Category → Platform → **ជ្រើស Website** → ដាក់ Service IDs
 - **💰 ឆែកលុយ API** → បង្ហាញ Balance គ្រប់ Website ម្តង
 - Order / Status / Refill ទៅតាម Website របស់ Service នោះ (ច្រលំគ្នាមិនបាន)
+- បើ SMM API ខ្វះសមតុល្យ Order នឹងរក្សាទុកក្នុង Queue ក្រោយកាត់លុយពី User ហើយ Auto-submit ម្តងទៀតរៀងរាល់ 3 នាទី រហូតដល់ API ទទួល Order
 - Website 1 ចាស់ត្រូវ migrate ស្វ័យប្រវត្តិទៅជា `p1` (Service + Order ចាស់នៅដដែល)
 
 Data ថ្មី: `smm_providers.json` (មាន API Key — ត្រូវបាន ignore ក្នុង `.gitignore`)

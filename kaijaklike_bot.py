@@ -3654,12 +3654,13 @@ def _smm_sync_refill(oid):
 
 def _is_provider_balance_error(msg):
     """True បើ SMM panel អស់លុយ / លុយមិនគ្រប់ — គួរ queue order ទុក auto-retry។"""
-    s = str(msg or "").lower()
+    s = re.sub(r"[^a-z0-9\u1780-\u17ff\u4e00-\u9fff]+", " ", str(msg or "").lower())
     keys = (
         "insufficient", "not enough", "no balance", "low balance",
         "balance is not enough", "not enough funds", "not enough money",
         "out of balance", "zero balance", "balance too low",
-        "no funds", "អស់លុយ", "លុយមិនគ្រប់", "សមតុល្យមិនគ្រប់",
+        "no funds", "low funds", "no money", "empty balance",
+        "អស់លុយ", "លុយមិនគ្រប់", "សមតុល្យមិនគ្រប់",
     )
     return any(k in s for k in keys)
 
