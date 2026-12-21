@@ -3656,14 +3656,12 @@ def _is_provider_balance_error(msg):
     """True បើ SMM panel អស់លុយ / លុយមិនគ្រប់ — គួរ queue order ទុក auto-retry។
     Panel ផ្សេងៗផ្ញើ error ខុសគ្នា ("Not enough funds", "neworder.error.not_enough_funds",
     "Insufficient balance", "low_balance"…) ដូច្នេះ normalize _ . - ជាដកឃ្លាមុនប្រៀបធៀប។"""
-    import re as _re
-    s = _re.sub(r"[_.\-]+", " ", str(msg or "").lower())
-    s = _re.sub(r"\s+", " ", s)
+    s = re.sub(r"[^a-z0-9\u1780-\u17ff\u4e00-\u9fff]+", " ", str(msg or "").lower()).strip()
     keys = (
         "insufficient", "not enough", "no balance", "low balance", "balance low",
         "balance is low", "balance too low", "balance is not enough", "out of balance",
         "zero balance", "no funds", "low funds", "not enough funds", "not enough money",
-        "add funds", "top up", "topup", "recharge", "unpaid balance",
+        "add funds", "top up", "topup", "recharge", "unpaid balance", "no money", "empty balance",
         "អស់លុយ", "លុយមិនគ្រប់", "សមតុល្យមិនគ្រប់",
     )
     return any(k in s for k in keys)
