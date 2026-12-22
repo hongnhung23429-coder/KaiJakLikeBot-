@@ -7443,6 +7443,8 @@ def admin_smm_kb():
     kb = ReplyKeyboardMarkup(resize_keyboard=True)
     kb.row(KeyboardButton("⚙️ កំណត់ SMM API", color="progress"),
            KeyboardButton("📋 SMM Services", color="active"))
+    kb.row(KeyboardButton("🎟️ Promo TikTok", color="progress"),
+           KeyboardButton("💰 ឆែកលុយ API", color="active"))
     kb.row(KeyboardButton("➕ បន្ថែម SMM", color="active"),
            KeyboardButton("✍️ Manual SMM", color="active"))
     kb.row(KeyboardButton("✏️ កែ SMM", color="progress"),
@@ -7453,8 +7455,7 @@ def admin_smm_kb():
            KeyboardButton("📈 របាយការណ៍ចំណេញ", color="active"))
     kb.row(KeyboardButton("🏆 Top Services/Clients", color="active"),
            KeyboardButton("⏰ Daily Report Auto", color="active"))
-    kb.row(KeyboardButton("⏱ ល្បឿន Poll", color="progress"),
-           KeyboardButton("💰 ឆែកលុយ API", color="active"))
+    kb.row(KeyboardButton("⏱ ល្បឿន Poll", color="progress"))
     kb.row(KeyboardButton("🏠 Admin Menu", color="inactive"))
     return kb
 
@@ -10092,8 +10093,12 @@ def _tkpa_menu(uid):
     kb = InlineKeyboardMarkup()
     kb.add(InlineKeyboardButton("➕ បង្កើត Code", callback_data="tkpa:add", color="active"),
            InlineKeyboardButton("📋 បញ្ជី / លុប", callback_data="tkpa:list", color="progress"))
-    bot.send_message(uid, "🇰🇭 <b>TikTok Khmer Promo Code</b>\n━━━━━━━━━━━━━━━━━━\n"
-                          "បញ្ចុះតម្លៃពេលទិញ Package TikTok Khmer (User វាយ code មុនផ្ញើ Link)។",
+    kb.add(InlineKeyboardButton("🏠 ត្រឡប់ Admin Menu", callback_data="tkpa:back", color="inactive"))
+    bot.send_message(uid, "🇰🇭 <b>Promo TikTok Khmer</b>\n━━━━━━━━━━━━━━━━━━\n"
+                          "១. បង្កើត Code\n"
+                          "២. ជ្រើស <b>Package TikTok Khmer</b>\n"
+                          "៣. User វាយ Code មុនផ្ញើ Link\n\n"
+                          "Code នីមួយៗ អាចប្រើបាន ១ ដង/1 User",
                      parse_mode="HTML", reply_markup=kb)
 
 @bot.message_handler(commands=["tkpromo"])
@@ -10127,6 +10132,8 @@ def cb_tkpa(call):
             lines.append("• " + tk_promo_describe(code, pr))
             kb.add(InlineKeyboardButton(f"🗑️ លុប {code}", callback_data=f"tkpa:del:{code}", color="danger"))
         bot.send_message(uid, "\n".join(lines), parse_mode="HTML", reply_markup=kb)
+    elif action == "back":
+        bot.send_message(uid, "🤖 <b>Admin Menu</b>", parse_mode="HTML", reply_markup=admin_kb())
     elif action == "del" and len(parts) > 2:
         code = parts[2].upper()
         if tk_promos.pop(code, None) is not None:
@@ -12695,6 +12702,9 @@ def handle_msg(message):
 
         if text == "⚙️ កំណត់ SMM API":
             _prov_menu(uid); return
+
+        if text == "🎟️ Promo TikTok":
+            _tkpa_menu(uid); return
 
         if text == "➕ បន្ថែម SMM":
             cats_kb = InlineKeyboardMarkup([
