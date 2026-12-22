@@ -2419,6 +2419,72 @@ def confirm_promo(code, uid):
     _save(PROMO_FILE, promos)
 
 # ═══════════════════════════════════════════════════════════
+#  TikTok Khmer PROMO CODE — បញ្ចុះតម្លៃពេលទិញ (ដាច់ដោយឡែកពី Promo Code ដាក់លុយ)
+#  code → {discount, pct, uses, used, user_used{uid:1}, expires(ts|0)}
+# ═══════════════════════════════════════════════════════════
+TK_PROMO_FILE = _dpath("smm_tk_promos.json")
+tk_promos = _load(TK_PROMO_FILE, {})
+_tk_promo_lock = threading.Lock()
+
+def tk_promo_check(uid, code, base_price):
+    """ផ្ទៀងផ្ទាត់ code (មិនប្រើសិទ្ធិ)។ ត្រឡប់ (final_price, discount, error|None)។"""
+    code = str(code or "").strip().upper()
+    base = float(base_price or 0)
+    p = tk_promos.get(code)
+    if not p:
+        return base, 0.0, "❌ Promo Code ខុស!"
+    exp = int(p.get("expires", 0) or 0)
+    if exp and time.time() > exp:
+        return base, 0.0, "❌ Promo Code ផុតកំណត់ហើយ!"
+    if int(p.get("uses", 0) or 0) > 0 and int(p.get("used", 0) or 0) >= int(p["uses"]):
+        return base, 0.0, "❌ Promo Code អស់សិទ្ធិប្រើហើយ!"
+    if str(uid) in (p.get("user_used") or {}):
+        return base, 0.0, "❌ អ្នកបានប្រើ Promo Code នេះរួចហើយ!"
+    try:
+        val = float(p.get("discount", 0) or 0)
+    except (TypeError, ValueError):
+        val = 0.0
+    disc = round(base * min(100.0, max(0.0, val)) / 100.0, 2) if p.get("pct") else min(max(0.0, val), base)
+    final = max(0.0, round(base - disc, 2))
+    return final, round(base - final, 2), None
+
+def tk_promo_consume(uid, code):
+    """ប្រើសិទ្ធិ code (atomic)។ False បើអស់សិទ្ធិ/ប្រើរួច។"""
+    code = str(code or "").strip().upper()
+    with _tk_promo_lock:
+        p = tk_promos.get(code)
+        if not p:
+            return False
+        if int(p.get("uses", 0) or 0) > 0 and int(p.get("used", 0) or 0) >= int(p["uses"]):
+            return False
+        uu = p.setdefault("user_used", {})
+        if str(uid) in uu:
+            return False
+        uu[str(uid)] = int(time.time())
+        p["used"] = int(p.get("used", 0) or 0) + 1
+        _save(TK_PROMO_FILE, tk_promos)
+        return True
+
+def tk_promo_release(uid, code):
+    """ដកសិទ្ធិត្រឡប់ (ពេល Balance មិនគ្រប់ បន្ទាប់ពី consume)។"""
+    code = str(code or "").strip().upper()
+    with _tk_promo_lock:
+        p = tk_promos.get(code)
+        if not p:
+            return
+        if (p.get("user_used") or {}).pop(str(uid), None) is not None:
+            p["used"] = max(0, int(p.get("used", 0) or 0) - 1)
+            _save(TK_PROMO_FILE, tk_promos)
+
+def tk_promo_describe(code, p):
+    v = float(p.get("discount", 0) or 0)
+    dtype = f"{v:.0f}%" if p.get("pct") else f"${v:.2f}"
+    uses = int(p.get("uses", 0) or 0)
+    exp = int(p.get("expires", 0) or 0)
+    exp_txt = time.strftime("%d/%m/%Y", time.localtime(exp)) if exp else "គ្មានកំណត់"
+    return (f"<code>{code}</code> — <b>{dtype}</b> · {int(p.get('used', 0) or 0)}/{uses or '∞'} used · ផុត: {exp_txt}")
+
+# ═══════════════════════════════════════════════════════════
 #  SMM HELPERS
 # ═══════════════════════════════════════════════════════════
 def _smm_get_categories():
@@ -9018,13 +9084,16 @@ def cb_smmqty(call):
         )
     waiting[uid] = {"step": "smm_link", "slug": slug, "qty": qty, "price": price,
                     "base_price": base_price, "discount_pct": pct, "discount_amt": disc_amt}
+    _rows = []
+    if _is_tiktok_khmer_service(slug, s):
+        _rows.append([InlineKeyboardButton("🎟️ មាន Promo Code?", callback_data="tkpromo:ask", color="progress")])
+    _rows.append([InlineKeyboardButton("❌ Cancel", callback_data="back:main", color="inactive")])
     try:
         bot.edit_message_text(
             link_prompt,
             chat_id=uid, message_id=call.message.message_id,
             parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("❌ Cancel", callback_data="back:main", color="inactive")]]))
+            reply_markup=InlineKeyboardMarkup(_rows))
     except:
         bot.send_message(uid, link_prompt, parse_mode="HTML", reply_markup=cancel_kb())
 
@@ -10007,6 +10076,64 @@ def cb_adminpromo(call):
             parse_mode="HTML", reply_markup=cancel_kb())
     elif action == "list":
         _show_promos(uid)
+
+@bot.callback_query_handler(func=lambda c: c.data == "tkpromo:ask")
+def cb_tkpromo_ask(call):
+    uid = call.message.chat.id
+    bot.answer_callback_query(call.id)
+    cur = waiting.get(uid)
+    if not isinstance(cur, dict) or cur.get("step") not in ("smm_link", "tkpromo_code"):
+        bot.send_message(uid, "⌛ Session ផុតកំណត់ — សូមជ្រើស Package ម្តងទៀត។", reply_markup=main_kb(uid))
+        return
+    waiting[uid] = {**cur, "step": "tkpromo_code"}
+    bot.send_message(uid, "🎟️ <b>វាយ Promo Code របស់អ្នក:</b>", parse_mode="HTML", reply_markup=cancel_kb())
+
+def _tkpa_menu(uid):
+    kb = InlineKeyboardMarkup()
+    kb.add(InlineKeyboardButton("➕ បង្កើត Code", callback_data="tkpa:add", color="active"),
+           InlineKeyboardButton("📋 បញ្ជី / លុប", callback_data="tkpa:list", color="progress"))
+    bot.send_message(uid, "🇰🇭 <b>TikTok Khmer Promo Code</b>\n━━━━━━━━━━━━━━━━━━\n"
+                          "បញ្ចុះតម្លៃពេលទិញ Package TikTok Khmer (User វាយ code មុនផ្ញើ Link)។",
+                     parse_mode="HTML", reply_markup=kb)
+
+@bot.message_handler(commands=["tkpromo"])
+def cmd_tkpromo(message):
+    if message.chat.id != ADMIN_ID: return
+    _tkpa_menu(message.chat.id)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("tkpa:"))
+def cb_tkpa(call):
+    uid = call.message.chat.id
+    if uid != ADMIN_ID:
+        bot.answer_callback_query(call.id); return
+    bot.answer_callback_query(call.id)
+    parts = call.data.split(":", 2)
+    action = parts[1]
+    if action == "add":
+        waiting[uid] = "tkpromo_add"
+        bot.send_message(uid,
+            "➕ <b>បង្កើត TikTok Khmer Promo Code</b>\n━━━━━━━━━━━━━━━━━━\n"
+            "Format: <code>CODE VALUE TYPE USES [DAYS]</code>\n"
+            "TYPE: <code>pct</code> (%) ឬ <code>fix</code> ($) · USES: <code>0</code> = មិនកំណត់ · DAYS: ផុតកំណត់ (ជាជម្រើស)\n\n"
+            "ឧទាហរណ៍:\n<code>KH10 10 pct 100</code>  → 10% off, 100 ដង\n"
+            "<code>NEWYEAR 0.50 fix 50 7</code>  → $0.50 off, 50 ដង, ផុត ៧ថ្ងៃ",
+            parse_mode="HTML", reply_markup=cancel_kb())
+    elif action == "list":
+        if not tk_promos:
+            bot.send_message(uid, "🎟️ គ្មាន TikTok Promo Code ទេ"); return
+        kb = InlineKeyboardMarkup()
+        lines = ["🇰🇭 <b>TikTok Khmer Promo Codes</b>\n━━━━━━━━━━━━━━━━━━"]
+        for code, pr in tk_promos.items():
+            lines.append("• " + tk_promo_describe(code, pr))
+            kb.add(InlineKeyboardButton(f"🗑️ លុប {code}", callback_data=f"tkpa:del:{code}", color="danger"))
+        bot.send_message(uid, "\n".join(lines), parse_mode="HTML", reply_markup=kb)
+    elif action == "del" and len(parts) > 2:
+        code = parts[2].upper()
+        if tk_promos.pop(code, None) is not None:
+            _save(TK_PROMO_FILE, tk_promos)
+            bot.send_message(uid, f"🗑️ បានលុប <code>{code}</code>", parse_mode="HTML")
+        else:
+            bot.send_message(uid, "❌ រកមិនឃើញ Code")
 
 # ═══════════════════════════════════════════════════════════
 #  /newbot CONFIRMATION + CLONE MANAGEMENT CALLBACKS
@@ -13605,6 +13732,43 @@ def handle_msg(message):
             parse_mode="HTML", reply_markup=cancel_kb())
         return
 
+    # Admin: បង្កើត TikTok Khmer Promo Code
+    if step == "tkpromo_add" and uid == ADMIN_ID:
+        parts = text.strip().split()
+        try:
+            if len(parts) < 4:
+                raise ValueError
+            code = re.sub(r"[^A-Za-z0-9_-]", "", parts[0]).upper()
+            value = float(parts[1]); is_pct = parts[2].lower() == "pct"
+            uses = int(parts[3]); days = int(parts[4]) if len(parts) > 4 else 0
+            if not code or value <= 0 or uses < 0 or days < 0 or parts[2].lower() not in ("pct", "fix"):
+                raise ValueError
+            if is_pct and value > 100:
+                raise ValueError
+        except ValueError:
+            bot.send_message(uid, "❌ Format ខុស!\nឧ: <code>KH10 10 pct 100</code> ឬ <code>NEWYEAR 0.50 fix 50 7</code>",
+                             parse_mode="HTML"); return
+        tk_promos[code] = {"discount": value, "pct": is_pct, "uses": uses, "used": 0, "user_used": {},
+                           "expires": int(time.time()) + days * 86400 if days else 0}
+        _save(TK_PROMO_FILE, tk_promos)
+        waiting.pop(uid, None)
+        bot.send_message(uid, "✅ <b>TikTok Promo Code បានបង្កើត!</b>\n" + tk_promo_describe(code, tk_promos[code]),
+                         parse_mode="HTML", reply_markup=admin_kb()); return
+
+    # User: វាយ TikTok Khmer Promo Code មុនផ្ញើ Link
+    if isinstance(step, dict) and step.get("step") == "tkpromo_code":
+        _slug, _qty = step["slug"], step["qty"]
+        _base = _smm_price_for_order(_slug, _qty)
+        _pr, _d1, _p1 = _apply_user_discount(uid, _slug, _base)
+        _final, _disc, _err = tk_promo_check(uid, text.strip(), _pr)
+        if _err:
+            bot.send_message(uid, _err + "\nសូមវាយ Code ម្តងទៀត ឬចុច Cancel។", reply_markup=cancel_kb()); return
+        waiting[uid] = {**step, "step": "smm_link", "promo": text.strip().upper()}
+        bot.send_message(uid,
+            f"✅ <b>Promo Code ត្រឹមត្រូវ!</b>\n🎟️ <code>{text.strip().upper()}</code> −${_disc:.2f}\n"
+            f"💰 <s>${_pr:.2f}</s> → <b>${_final:.2f}</b>\n━━━━━━━━━━━━━━━━━━\n🔗 <b>ផ្ញើ Link ឥឡូវនេះ:</b>",
+            parse_mode="HTML", reply_markup=cancel_kb()); return
+
     # SMM link step
     if isinstance(step, dict) and step.get("step") == "smm_link":
         slug  = step["slug"]
@@ -13613,6 +13777,14 @@ def handle_msg(message):
         base_price = _smm_price_for_order(slug, qty)
         price, disc_amt, disc_pct = _apply_user_discount(uid, slug, base_price)
         link  = text.strip()
+        promo_code, promo_disc = "", 0.0
+        if step.get("promo") and _is_tiktok_khmer_service(slug):
+            _pf, _pd, _perr = tk_promo_check(uid, step["promo"], price)
+            if _perr:
+                waiting[uid] = {k_: v_ for k_, v_ in step.items() if k_ != "promo"}
+                bot.send_message(uid, _perr + "\n⚠️ Promo Code ត្រូវបានដកចេញ — សូមផ្ញើ Link ម្តងទៀត (តម្លៃធម្មតា)។",
+                                 reply_markup=cancel_kb()); return
+            promo_code, promo_disc, price = str(step["promo"]).upper(), _pd, _pf
         s = smm_services.get(slug)
         if not s:
             waiting.pop(uid, None)
@@ -13623,7 +13795,12 @@ def handle_msg(message):
             bot.send_message(uid, err, parse_mode="HTML", reply_markup=cancel_kb())
             return
         waiting.pop(uid, None)
+        if promo_code and not tk_promo_consume(uid, promo_code):
+            bot.send_message(uid, "❌ Promo Code អស់សិទ្ធិប្រើ ឬត្រូវបានប្រើរួច — សូមជ្រើស Package ម្តងទៀត។",
+                             reply_markup=main_kb(uid)); return
         if not try_ded_bal(uid, price):
+            if promo_code:
+                tk_promo_release(uid, promo_code)
             bot.send_message(uid,
                 f"❌ Balance មិនគ្រប់!\n💳 ${bal(uid):.2f} | Need: ${price:.2f}",
                 parse_mode="HTML", reply_markup=main_kb(uid))
@@ -13679,6 +13856,9 @@ def handle_msg(message):
                     order_rec["base_price"] = base_price
                     order_rec["discount_pct"] = disc_pct
                     order_rec["discount_amt"] = disc_amt
+                if promo_code:
+                    order_rec["promo_code"] = promo_code
+                    order_rec["promo_discount"] = promo_disc
                 smm_orders[oid] = order_rec
                 _save(SMM_ORD_FILE, smm_orders)
                 bot.send_message(
@@ -13711,6 +13891,8 @@ def handle_msg(message):
                     logger.debug(f"[silent] {_e}")
                 return
             add_bal(uid, price)
+            if promo_code:
+                tk_promo_release(uid, promo_code)   # order បរាជ័យ → សងលុយ + ដកសិទ្ធិ Promo ត្រឡប់
             bot.send_message(
                 uid,
                 "\n".join([
@@ -13750,6 +13932,9 @@ def handle_msg(message):
             order_rec["base_price"] = base_price
             order_rec["discount_pct"] = disc_pct
             order_rec["discount_amt"] = disc_amt
+        if promo_code:
+            order_rec["promo_code"] = promo_code
+            order_rec["promo_discount"] = promo_disc
         smm_orders[oid] = order_rec
         _save(SMM_ORD_FILE, smm_orders)
 
@@ -13758,6 +13943,8 @@ def handle_msg(message):
         disc_line = ""
         if disc_pct > 0:
             disc_line = f"\n🏷️ បញ្ចុះ {disc_pct:.0f}%: <s>${base_price:.2f}</s> → <b>${price:.2f}</b>"
+        if promo_code:
+            disc_line += f"\n🎟️ Promo <code>{promo_code}</code>: −${promo_disc:.2f}"
 
         if is_tiktok_promote:
             bot.send_message(uid,

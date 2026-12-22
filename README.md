@@ -33,3 +33,8 @@ Data ថ្មី: `smm_providers.json` (មាន API Key — ត្រូវ�
 
 ## Env vars
 BOT_TOKEN, ADMIN_ID, CAMRAPID_API_KEY, ... (មើល `render.yaml`)
+
+## 🎟️ TikTok Khmer Promo Code (បញ្ចុះតម្លៃពេលទិញ)
+- Admin: `/tkpromo` → ➕ បង្កើត: `CODE VALUE pct|fix USES [DAYS]` (ឧ. `KH10 10 pct 100`, `NEWYEAR 0.50 fix 50 7`)
+- User: ជ្រើស Package TikTok Khmer → ចុច **🎟️ មាន Promo Code?** → វាយ Code → ផ្ញើ Link
+- 1 User ប្រើបាន 1 ដង/Code · សិទ្ធិត្រូវបានដកត្រឡប់ បើ Balance មិនគ្រប់ ឬ Order បរាជ័យ (សងលុយ) · ទិន្នន័យ `smm_tk_promos.json`
