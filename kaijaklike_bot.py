@@ -11597,6 +11597,29 @@ def handle_msg(message):
     if (uid == ADMIN_ID and uid not in admin_user_mode) or uid in sub_admins:
         _is_master_admin = (uid == ADMIN_ID)  # gate for master-only features
 
+        # Admin: បង្កើត TikTok Khmer Promo Code
+        if step == "tkpromo_add" and uid == ADMIN_ID:
+            parts = text.strip().split()
+            try:
+                if len(parts) < 4:
+                    raise ValueError
+                code = re.sub(r"[^A-Za-z0-9_-]", "", parts[0]).upper()
+                value = float(parts[1]); is_pct = parts[2].lower() == "pct"
+                uses = int(parts[3]); days = int(parts[4]) if len(parts) > 4 else 0
+                if not code or value <= 0 or uses < 0 or days < 0 or parts[2].lower() not in ("pct", "fix"):
+                    raise ValueError
+                if is_pct and value > 100:
+                    raise ValueError
+            except ValueError:
+                bot.send_message(uid, "❌ Format ខុស!\nឧ: <code>KH10 10 pct 100</code> ឬ <code>NEWYEAR 0.50 fix 50 7</code>",
+                                 parse_mode="HTML", reply_markup=cancel_kb()); return
+            tk_promos[code] = {"discount": value, "pct": is_pct, "uses": uses, "used": 0, "user_used": {},
+                               "expires": int(time.time()) + days * 86400 if days else 0}
+            _save(TK_PROMO_FILE, tk_promos)
+            waiting.pop(uid, None)
+            bot.send_message(uid, "✅ <b>TikTok Promo Code បានបង្កើត!</b>\n" + tk_promo_describe(code, tk_promos[code]),
+                             parse_mode="HTML", reply_markup=admin_kb()); return
+
         # ── Premium Emoji button flow (replaces manual /setemojis, /emojiid) ──
         if isinstance(step, dict) and step.get("step") == "await_setemoji_single" and uid == ADMIN_ID:
             ch = step["char"]
@@ -13741,29 +13764,6 @@ def handle_msg(message):
             f"📷 សូមផ្ញើ <b>Screenshot ភស្តុតាងផ្ទេរប្រាក់</b> (App ធនាគារ / KHQR):",
             parse_mode="HTML", reply_markup=cancel_kb())
         return
-
-    # Admin: បង្កើត TikTok Khmer Promo Code
-    if step == "tkpromo_add" and uid == ADMIN_ID:
-        parts = text.strip().split()
-        try:
-            if len(parts) < 4:
-                raise ValueError
-            code = re.sub(r"[^A-Za-z0-9_-]", "", parts[0]).upper()
-            value = float(parts[1]); is_pct = parts[2].lower() == "pct"
-            uses = int(parts[3]); days = int(parts[4]) if len(parts) > 4 else 0
-            if not code or value <= 0 or uses < 0 or days < 0 or parts[2].lower() not in ("pct", "fix"):
-                raise ValueError
-            if is_pct and value > 100:
-                raise ValueError
-        except ValueError:
-            bot.send_message(uid, "❌ Format ខុស!\nឧ: <code>KH10 10 pct 100</code> ឬ <code>NEWYEAR 0.50 fix 50 7</code>",
-                             parse_mode="HTML"); return
-        tk_promos[code] = {"discount": value, "pct": is_pct, "uses": uses, "used": 0, "user_used": {},
-                           "expires": int(time.time()) + days * 86400 if days else 0}
-        _save(TK_PROMO_FILE, tk_promos)
-        waiting.pop(uid, None)
-        bot.send_message(uid, "✅ <b>TikTok Promo Code បានបង្កើត!</b>\n" + tk_promo_describe(code, tk_promos[code]),
-                         parse_mode="HTML", reply_markup=admin_kb()); return
 
     # User: វាយ TikTok Khmer Promo Code មុនផ្ញើ Link
     if isinstance(step, dict) and step.get("step") == "tkpromo_code":
