@@ -13,7 +13,7 @@ import os
   pip install pyTelegramBotAPI requests flask qrcode pillow --break-system-packages
 """
 
-import json, logging, time, re, threading, io, os, sys, subprocess, datetime, base64
+import hashlib, json, logging, time, re, threading, io, os, sys, subprocess, datetime, base64
 import shutil
 import zipfile
 from decimal import Decimal as _Decimal, ROUND_HALF_UP as _ROUND_HALF_UP
@@ -3836,6 +3836,9 @@ def _smm_try_submit_queued_locked(oid):
         err = (str(res.get("error")) if isinstance(res, dict) and res.get("error") else "retry failed")
         o["api_last_error"] = err
         o["api_retry_ts"] = int(time.time())
+        if _is_service_id_error(err):
+            try: _svcfix_alert(o.get("slug"), err)
+            except Exception: pass
         if isinstance(res, dict) and res.get("error") and not _is_provider_balance_error(err):
             # Panel ឆ្លើយ error ពិត (មិនមែនអស់លុយ) → រាប់ ៣ដងជាប់គ្នា ទើបសងលុយ
             o["api_fail_count"] = int(o.get("api_fail_count", 0) or 0) + 1
@@ -10192,13 +10195,44 @@ def _tkpa_menu(uid):
                           "Code នីមួយៗ អាចប្រើបាន ១ ដង/1 User",
                      parse_mode="HTML", reply_markup=kb)
 
-@bot.message_handler(commands=["smmcheck"])
-def cmd_smmcheck(message):
-    """Admin: ពិនិត្យ service ក្នុង bot ថា api_id នៅមានលើ SMM panel ឬអត់ (រក "Service not found or inactive")"""
-    if message.chat.id != ADMIN_ID: return
-    lists, errs = {}, []
-    bad = []
-    total = 0
+# ── ពិនិត្យ API ID ខុស + ជូនដំណឹង Admin មានប៊ូតុងកែ ──
+_svcfix_keys = {}        # key(6) -> slug  (callback_data ខ្លី)
+_svcfix_last = {}        # slug -> ts alert ចុងក្រោយ (cooldown)
+SVCFIX_COOLDOWN = 6 * 3600
+SVC_CHECK_INTERVAL = int(os.environ.get("SVC_CHECK_INTERVAL", "21600") or 21600)   # default 6h
+_SVC_ERR_HINTS = ("service not found", "inactive", "invalid service", "incorrect service", "service id", "service does not exist", "unknown service")
+
+def _svcfix_key(slug):
+    k = hashlib.md5(str(slug).encode()).hexdigest()[:8]
+    _svcfix_keys[k] = slug
+    return k
+
+def _is_service_id_error(msg):
+    m = str(msg or "").lower()
+    return any(h in m for h in _SVC_ERR_HINTS)
+
+def _smm_panel_list(pid):
+    """ទាញ service list ទាំងមូលពី panel (cache 60s ក្នុង _smm_svc_list_cache). ត្រឡប់ list ឬ None"""
+    _pid, prov = _prov_get(pid or None)
+    if not _prov_ready(prov):
+        return None
+    ent = _smm_svc_list_cache.get(_pid)
+    if ent and time.time() - ent[0] < 60:
+        return ent[1]
+    try:
+        r = http.post(prov["url"], data={"key": prov["key"], "action": "services"}, timeout=40)
+        d = r.json()
+        if not isinstance(d, list):
+            return None
+        _smm_svc_list_cache[_pid] = (time.time(), d)
+        return d
+    except Exception as e:
+        logger.warning(f"[svc_check] list {pid}: {e}")
+        return None
+
+def _smm_find_bad_services():
+    """ត្រឡប់ (bad, errs, total): bad = [(slug, sv, reason)]"""
+    bad, errs, total, ids = [], [], 0, {}
     for slug, sv in list(smm_services.items()):
         if not isinstance(sv, dict) or sv.get("manual") or not sv.get("api_id"):
             continue
@@ -10206,27 +10240,138 @@ def cmd_smmcheck(message):
         pid, prov = _prov_get(sv.get("provider_id") or None)
         if not _prov_ready(prov):
             bad.append((slug, sv, "provider មិនទាន់ភ្ជាប់")); continue
-        if pid not in lists:
-            try:
-                r = http.post(prov["url"], data={"key": prov["key"], "action": "services"}, timeout=40)
-                d = r.json()
-                if isinstance(d, dict):
-                    errs.append(f"{prov.get('name', pid)}: {d.get('error') or 'format ខុស'}"); lists[pid] = None
-                else:
-                    lists[pid] = {str(x.get("service")) for x in d if isinstance(x, dict)}
-            except Exception as e:
-                errs.append(f"{prov.get('name', pid)}: {e}"); lists[pid] = None
-        ids = lists[pid]
-        if ids is not None and str(sv.get("api_id")) not in ids:
+        if pid not in ids:
+            lst = _smm_panel_list(pid)
+            if lst is None:
+                errs.append(f"{prov.get('name', pid)}: ទាញ list ពី panel មិនបាន")
+            ids[pid] = None if lst is None else {str(x.get("service")) for x in lst if isinstance(x, dict)}
+        if ids[pid] is not None and str(sv.get("api_id")) not in ids[pid]:
             bad.append((slug, sv, "មិនមានលើ panel (ID ខុស ឬត្រូវបានលុប/បិទ)"))
+    return bad, errs, total
+
+def _svcfix_kb(slug):
+    k = _svcfix_key(slug)
+    kb = InlineKeyboardMarkup()
+    kb.row(InlineKeyboardButton("🔢 ដាក់ ID ថ្មី", callback_data=f"svcfix:set:{k}"),
+           InlineKeyboardButton("🔍 ស្នើ ID ស្រដៀង", callback_data=f"svcfix:sug:{k}"))
+    return kb
+
+def _svcfix_alert(slug, reason, force=False):
+    """ផ្ញើសារ admin មានប៊ូតុងកែ API ID (cooldown 6h ក្នុង service តែមួយ)"""
+    sv = smm_services.get(slug)
+    if not sv:
+        return False
+    now_ = time.time()
+    if not force and now_ - _svcfix_last.get(slug, 0) < SVCFIX_COOLDOWN:
+        return False
+    _svcfix_last[slug] = now_
+    try:
+        bot.send_message(ADMIN_ID, "\n".join([
+            "⚠️ <b>Service API ID ខុស / មិនដំណើរការ</b>",
+            f"📊 <b>{sv.get('label', slug)}</b>",
+            f"🆔 API ID ឥឡូវ: <code>{sv.get('api_id')}</code>",
+            f"🏷 Provider: <code>{sv.get('provider_id') or 'default'}</code>",
+            f"❓ មូលហេតុ: <i>{reason}</i>",
+            "",
+            "សូមដាក់ API ID ថ្មី ឬចុច «ស្នើ ID ស្រដៀង» ឲ្យ bot រកជូនពី panel។",
+        ]), parse_mode="HTML", reply_markup=_svcfix_kb(slug))
+        return True
+    except Exception as e:
+        logger.warning(f"[svcfix alert] {e}")
+        return False
+
+def _svc_check_cycle(alert=True):
+    bad, errs, total = _smm_find_bad_services()
+    n = 0
+    if alert:
+        for slug, sv, why in bad:
+            if _svcfix_alert(slug, why):
+                n += 1
+    return bad, errs, total, n
+
+def _svc_check_watcher():
+    time.sleep(120)
+    while True:
+        try:
+            _svc_check_cycle(alert=True)
+        except Exception as e:
+            logger.error(f"[svc_check watcher] {e}")
+        time.sleep(max(900, SVC_CHECK_INTERVAL))
+
+@bot.message_handler(commands=["smmcheck"])
+def cmd_smmcheck(message):
+    """Admin: ពិនិត្យ service ក្នុង bot ថា api_id នៅមានលើ SMM panel ឬអត់ — service ខុសនីមួយៗ ផ្ញើសារ + ប៊ូតុងកែ"""
+    if message.chat.id != ADMIN_ID: return
+    bad, errs, total = _smm_find_bad_services()
     lines = ["🔎 <b>SMM Service Check</b>", f"ពិនិត្យ: <b>{total}</b> service | មានបញ្ហា: <b>{len(bad)}</b>"]
-    for slug, sv, why in bad[:40]:
-        lines.append(f"❌ <b>{sv.get('label', slug)}</b> — API ID <code>{sv.get('api_id')}</code>\n   <i>{why}</i>")
-    if len(bad) > 40: lines.append(f"… និង {len(bad)-40} ទៀត")
     for e in errs: lines.append(f"⚠️ {e}")
     if not bad and not errs: lines.append("✅ Service ទាំងអស់មាននៅលើ panel")
-    else: lines.append("\nកែ API ID ក្នុង Admin → SMM Services ឬបិទ service នោះ។")
+    elif bad: lines.append("📩 សារកែ ID នីមួយៗកំពុងផ្ញើ (ពីលើបំផុត 15)")
     bot.send_message(message.chat.id, "\n".join(lines), parse_mode="HTML")
+    for slug, sv, why in bad[:15]:
+        _svcfix_alert(slug, why, force=True)
+    if len(bad) > 15:
+        bot.send_message(message.chat.id, f"… និង {len(bad)-15} ទៀត (កែ 15 ដំបូង រួចវាយ /smmcheck ម្តងទៀត)")
+
+def _svcfix_apply(slug, new_id):
+    sv = smm_services.get(slug)
+    if not sv:
+        return False, "service មិនមាន"
+    pid = sv.get("provider_id") or None
+    info = _smm_fetch_service(new_id, pid=pid)
+    if not info:
+        return False, f"ID <code>{new_id}</code> មិនមានលើ panel"
+    old = sv.get("api_id")
+    sv["api_id"] = str(new_id) if not isinstance(old, int) else (int(new_id) if str(new_id).isdigit() else str(new_id))
+    for k_ in ("min", "max"):
+        if info.get(k_):
+            sv[k_] = info[k_]
+    _save(SMM_SVC_FILE, smm_services)
+    _svcfix_last.pop(slug, None)
+    return True, (f"✅ <b>{sv.get('label', slug)}</b>\n🆔 {old} → <code>{sv['api_id']}</code>\n"
+                  f"📋 Panel: {info.get('raw_name')}\n💲 Panel rate: <code>{info.get('cost_rate')}</code>/1000 | Min {sv.get('min')} / Max {sv.get('max')}\n"
+                  f"⚠️ សូមពិនិត្យតម្លៃលក់/cost_rate របស់ service នេះ (bot មិនកែតម្លៃឲ្យទេ)")
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("svcfix:"))
+def cb_svcfix(call):
+    uid = call.message.chat.id
+    if uid != ADMIN_ID:
+        bot.answer_callback_query(call.id); return
+    parts = call.data.split(":")
+    act = parts[1]; slug = _svcfix_keys.get(parts[2]) if len(parts) > 2 else None
+    if not slug or slug not in smm_services:
+        bot.answer_callback_query(call.id, "Service មិនមាន/ផុតកំណត់ — វាយ /smmcheck ម្តងទៀត", show_alert=True); return
+    sv = smm_services[slug]
+    if act == "set":
+        bot.answer_callback_query(call.id)
+        waiting[uid] = f"svcfix_set:{parts[2]}"
+        bot.send_message(uid, f"🔢 ផ្ញើ <b>API ID ថ្មី</b> សម្រាប់ <b>{sv.get('label', slug)}</b>\n(លេខ ID ពី panel · ឥឡូវ: <code>{sv.get('api_id')}</code>)",
+                         parse_mode="HTML", reply_markup=cancel_kb())
+    elif act == "sug":
+        bot.answer_callback_query(call.id, "កំពុងរក…")
+        lst = _smm_panel_list(sv.get("provider_id") or None)
+        if not lst:
+            bot.send_message(uid, "❌ ទាញ list ពី panel មិនបាន — សូមដាក់ ID ដោយដៃ", reply_markup=_svcfix_kb(slug)); return
+        import difflib
+        norm = lambda t: re.sub(r"[^a-z0-9]+", " ", str(t).lower()).strip()
+        target = norm(sv.get("label", ""))
+        scored = []
+        for x in lst:
+            if not isinstance(x, dict): continue
+            nm = x.get("name") or x.get("Name") or ""
+            scored.append((difflib.SequenceMatcher(None, target, norm(nm)).ratio(), x))
+        scored.sort(key=lambda t: -t[0])
+        top = scored[:5]
+        kb = InlineKeyboardMarkup(); lines = [f"🔍 <b>ID ស្រដៀងសម្រាប់</b> {sv.get('label', slug)}:"]
+        for r_, x in top:
+            sid = str(x.get("service")); nm = str(x.get("name") or "")[:60]
+            lines.append(f"• <code>{sid}</code> — {nm} | ${x.get('rate','?')}/1k ({int(r_*100)}%)")
+            kb.row(InlineKeyboardButton(f"✅ ប្រើ {sid}", callback_data=f"svcfix:use:{parts[2]}:{sid}"[:64]))
+        bot.send_message(uid, "\n".join(lines), parse_mode="HTML", reply_markup=kb)
+    elif act == "use" and len(parts) > 3:
+        ok, msg = _svcfix_apply(slug, parts[3])
+        bot.answer_callback_query(call.id, "✅ បានកែ" if ok else "❌ មិនបាន", show_alert=not ok)
+        bot.send_message(uid, msg, parse_mode="HTML")
 
 @bot.message_handler(commands=["smmfix"])
 def cmd_smmfix(message):
@@ -11750,6 +11895,23 @@ def handle_msg(message):
     # ════════════════════════════════════════
     if (uid == ADMIN_ID and uid not in admin_user_mode) or uid in sub_admins:
         _is_master_admin = (uid == ADMIN_ID)  # gate for master-only features
+
+        # Admin: ដាក់ API ID ថ្មីឲ្យ service (ពីប៊ូតុង svcfix)
+        if isinstance(step, str) and step.startswith("svcfix_set:") and uid == ADMIN_ID:
+            _slug = _svcfix_keys.get(step.split(":", 1)[1])
+            _nid = re.sub(r"[^A-Za-z0-9_-]", "", text.strip())
+            if not _slug or _slug not in smm_services:
+                waiting.pop(uid, None)
+                bot.send_message(uid, "❌ Service មិនមាន — វាយ /smmcheck ម្តងទៀត", reply_markup=admin_kb()); return
+            if not _nid:
+                bot.send_message(uid, "❌ ID ត្រូវតែជាលេខ/អក្សរ — ផ្ញើម្តងទៀត", reply_markup=cancel_kb()); return
+            _ok, _msg = _svcfix_apply(_slug, _nid)
+            if _ok:
+                waiting.pop(uid, None)
+                bot.send_message(uid, _msg, parse_mode="HTML", reply_markup=admin_kb())
+            else:
+                bot.send_message(uid, _msg + "\nផ្ញើ ID ផ្សេង ឬចុច ✕ Cancel", parse_mode="HTML", reply_markup=cancel_kb())
+            return
 
         # Admin: បង្កើត TikTok Khmer Promo Code
         if step == "tkpromo_add" and uid == ADMIN_ID:
@@ -14054,6 +14216,9 @@ def handle_msg(message):
                 except Exception as _e:
                     logger.debug(f"[silent] {_e}")
                 return
+            if _is_service_id_error(api_err_msg):
+                try: _svcfix_alert(slug, api_err_msg)
+                except Exception as _e: logger.debug(f"[silent] {_e}")
             add_bal(uid, price)
             if promo_code:
                 tk_promo_release(uid, promo_code)   # order បរាជ័យ → សងលុយ + ដកសិទ្ធិ Promo ត្រឡប់
@@ -15309,6 +15474,7 @@ if __name__ == "__main__":
     threading.Thread(target=_self_ping, daemon=True).start()
     threading.Thread(target=_smm_order_watcher, daemon=True).start()
     threading.Thread(target=_smm_queue_watcher, daemon=True).start()
+    threading.Thread(target=_svc_check_watcher, daemon=True).start()
     threading.Thread(target=_daily_report_scheduler, daemon=True).start()
     threading.Thread(target=_disk_watchdog, daemon=True).start()
     threading.Thread(target=_auto_backup_scheduler, daemon=True).start()

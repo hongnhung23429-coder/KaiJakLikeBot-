@@ -42,3 +42,6 @@ BOT_TOKEN, ADMIN_ID, CAMRAPID_API_KEY, ... (មើល `render.yaml`)
 ### SMM recovery (`/smmfix`, admin only)
 Orders left stuck or refunded because the SMM panel had no funds (before the queue existed) can be recovered:
 `/smmfix` shows counts, `/smmfix run` queues stuck (unrefunded) orders, `/smmfix revive` also revives refunded ones by charging the user again **only if their balance covers it**, and notifies them. Stuck orders are also re-queued automatically on bot start.
+
+### Wrong SMM service ID alerts
+The bot checks every API service against its panel (at start + every 6h, `SVC_CHECK_INTERVAL` env seconds, and on `/smmcheck`). It also alerts when an order fails with "Service not found / inactive". Each alert goes to the admin with buttons: **🔢 ដាក់ ID ថ្មី** (type the new ID) and **🔍 ស្នើ ID ស្រដៀង** (top-5 panel services by name, tap **✅ ប្រើ** to apply). The bot updates `api_id` (+ min/max) only; it never changes prices.
