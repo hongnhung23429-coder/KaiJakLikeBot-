@@ -10249,6 +10249,22 @@ def _smm_find_bad_services():
             bad.append((slug, sv, "មិនមានលើ panel (ID ខុស ឬត្រូវបានលុប/បិទ)"))
     return bad, errs, total
 
+def _svc_product_label(slug, sv):
+    """ឈ្មោះ Platform/Product របស់ service (Facebook, TikTok …) សម្រាប់បង្ហាញ admin"""
+    plat = ""
+    try:
+        plat = _PLATFORM_LABEL_BY_KEY.get(sv.get("platform"), "") or ""
+    except Exception:
+        plat = ""
+    if not plat:
+        hay = f" {slug} {sv.get('category','')} {sv.get('label','')} ".lower()
+        for kw, nm in (("tiktok", "TikTok"), ("facebook", "Facebook"), ("instagram", "Instagram"), ("youtube", "YouTube"),
+                       ("telegram", "Telegram"), ("twitter", "Twitter/X"), ("shopee", "Shopee"), ("spotify", "Spotify")):
+            if kw in hay:
+                plat = nm; break
+    cat = str(sv.get("category") or "")
+    return plat, cat
+
 def _svcfix_kb(slug):
     k = _svcfix_key(slug)
     kb = InlineKeyboardMarkup()
@@ -10268,6 +10284,7 @@ def _svcfix_alert(slug, reason, force=False):
     try:
         bot.send_message(ADMIN_ID, "\n".join([
             "⚠️ <b>Service API ID ខុស / មិនដំណើរការ</b>",
+            f"📱 Product: <b>{_svc_product_label(slug, sv)[0] or 'មិនស្គាល់'}</b>" + (f" · {_svc_product_label(slug, sv)[1]}" if _svc_product_label(slug, sv)[1] else ""),
             f"📊 <b>{sv.get('label', slug)}</b>",
             f"🆔 API ID ឥឡូវ: <code>{sv.get('api_id')}</code>",
             f"🏷 Provider: <code>{sv.get('provider_id') or 'default'}</code>",
@@ -10328,7 +10345,7 @@ def _svcfix_apply(slug, new_id):
             sv[k_] = info[k_]
     _save(SMM_SVC_FILE, smm_services)
     _svcfix_last.pop(slug, None)
-    return True, (f"✅ <b>{sv.get('label', slug)}</b>\n🆔 {old} → <code>{sv['api_id']}</code>\n"
+    return True, (f"✅ <b>{sv.get('label', slug)}</b> ({_svc_product_label(slug, sv)[0] or 'service'})\n🆔 {old} → <code>{sv['api_id']}</code>\n"
                   f"📋 Panel: {info.get('raw_name')}\n💲 Panel rate: <code>{info.get('cost_rate')}</code>/1000 | Min {sv.get('min')} / Max {sv.get('max')}\n"
                   f"⚠️ សូមពិនិត្យតម្លៃលក់/cost_rate របស់ service នេះ (bot មិនកែតម្លៃឲ្យទេ)")
 
