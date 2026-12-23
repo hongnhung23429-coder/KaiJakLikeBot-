@@ -45,3 +45,6 @@ Orders left stuck or refunded because the SMM panel had no funds (before the que
 
 ### Wrong SMM service ID alerts
 The bot checks every API service against its panel (at start + every 6h, `SVC_CHECK_INTERVAL` env seconds, and on `/smmcheck`). It also alerts when an order fails with "Service not found / inactive". Each alert goes to the admin with buttons: **🔢 ដាក់ ID ថ្មី** (type the new ID) and **🔍 ស្នើ ID ស្រដៀង** (top-5 panel services by name, tap **✅ ប្រើ** to apply). The bot updates `api_id` (+ min/max) only; it never changes prices.
+
+### Profit check (`/smmmargin`)
+Compares each API service's panel rate with the selling rate vs the global profit %. Flags losses, stale `cost_rate`, and custom prices far from target; a button syncs `cost_rate` to the panel (selling price then follows cost × (1+profit%)). When a service ID is changed through the alert buttons, `cost_rate` is updated automatically for %-priced services (flat/custom prices are left alone and the real margin is shown).

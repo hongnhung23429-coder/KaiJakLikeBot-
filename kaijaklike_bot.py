@@ -10339,15 +10339,39 @@ def _svcfix_apply(slug, new_id):
     if not info:
         return False, f"ID <code>{new_id}</code> មិនមានលើ panel"
     old = sv.get("api_id")
+    old_rate = float(sv.get("cost_rate", 0) or 0)
     sv["api_id"] = str(new_id) if not isinstance(old, int) else (int(new_id) if str(new_id).isdigit() else str(new_id))
     for k_ in ("min", "max"):
         if info.get(k_):
             sv[k_] = info[k_]
+    new_rate = float(str(info.get("cost_rate") or 0).replace(",", "") or 0)
+    pct = _smm_profit_pct()
+    if sv.get("flat_price"):
+        sell1k = float(sv["flat_price"]) * 1000
+        mode = "💵 តម្លៃថេរ (flat) — bot មិនកែតម្លៃ"
+    elif sv.get("custom_price"):
+        sell1k = float(sv["custom_price"])
+        mode = "✏️ តម្លៃកំណត់ដោយដៃ (custom) — bot មិនកែតម្លៃ"
+    else:
+        sv["cost_rate"] = info.get("cost_rate")      # តម្លៃលក់ = cost × (1 + profit%) → ធ្វើតាម % ដែលកំណត់
+        sell1k = _smm_sell_rate(new_rate, slug)
+        mode = f"📈 តាម Profit {pct:g}% — cost_rate ធ្វើបច្ចុប្បន្នភាព {old_rate:g} → {new_rate:g}"
     _save(SMM_SVC_FILE, smm_services)
     _svcfix_last.pop(slug, None)
+    real = ((sell1k - new_rate) / new_rate * 100) if new_rate > 0 else 0.0
+    warn = ""
+    if new_rate > 0 and sell1k <= new_rate and not sv.get("flat_price"):
+        warn = "\n🚨 <b>ខាត!</b> តម្លៃលក់ ≤ តម្លៃដើមលើ panel — សូមកែតម្លៃ"
+    elif new_rate > 0 and abs(real - pct) > 5 and not (sv.get("flat_price") or sv.get("custom_price")):
+        warn = f"\n⚠️ Profit ពិត {real:.1f}% ≠ {pct:g}%"
+    elif new_rate > 0 and sv.get("custom_price"):
+        warn = f"\nℹ️ Profit ពិតតាមតម្លៃកំណត់: <b>{real:.1f}%</b> (គោលដៅ {pct:g}%)"
+    elif sv.get("flat_price"):
+        warn = "\nℹ️ Flat price = តម្លៃទាំង order — សូមពិនិត្យដោយដៃថាគ្របដណ្តប់ cost ថ្មី"
     return True, (f"✅ <b>{sv.get('label', slug)}</b> ({_svc_product_label(slug, sv)[0] or 'service'})\n🆔 {old} → <code>{sv['api_id']}</code>\n"
-                  f"📋 Panel: {info.get('raw_name')}\n💲 Panel rate: <code>{info.get('cost_rate')}</code>/1000 | Min {sv.get('min')} / Max {sv.get('max')}\n"
-                  f"⚠️ សូមពិនិត្យតម្លៃលក់/cost_rate របស់ service នេះ (bot មិនកែតម្លៃឲ្យទេ)")
+                  f"📋 Panel: {info.get('raw_name')}\n"
+                  f"💲 Panel cost: <code>{new_rate:g}</code>/1000 → លក់: <code>{sell1k:g}</code>/1000\n"
+                  f"{mode}\n📊 Min {sv.get('min')} / Max {sv.get('max')}{warn}")
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("svcfix:"))
 def cb_svcfix(call):
@@ -10389,6 +10413,87 @@ def cb_svcfix(call):
         ok, msg = _svcfix_apply(slug, parts[3])
         bot.answer_callback_query(call.id, "✅ បានកែ" if ok else "❌ មិនបាន", show_alert=not ok)
         bot.send_message(uid, msg, parse_mode="HTML")
+
+@bot.message_handler(commands=["smmmargin"])
+def cmd_smmmargin(message):
+    """Admin: ប្រៀបធៀបតម្លៃដើមលើ panel ជាមួយតម្លៃលក់ ថាតាម Profit % ដែលកំណត់ឬអត់"""
+    if message.chat.id != ADMIN_ID: return
+    pct = _smm_profit_pct()
+    rows, lists, errs, total = [], {}, [], 0
+    for slug, sv in list(smm_services.items()):
+        if not isinstance(sv, dict) or sv.get("manual") or not sv.get("api_id") or _is_fox_service_slug(slug, sv):
+            continue
+        total += 1
+        pid, prov = _prov_get(sv.get("provider_id") or None)
+        if pid not in lists:
+            lst = _smm_panel_list(pid)
+            if lst is None:
+                errs.append(f"{prov.get('name', pid) if prov else pid}: ទាញ list មិនបាន")
+            lists[pid] = None if lst is None else {str(x.get("service")): x for x in lst if isinstance(x, dict)}
+        if lists[pid] is None:
+            continue
+        px = lists[pid].get(str(sv.get("api_id")))
+        if not px:
+            continue   # ID ខុស — ប្រើ /smmcheck
+        try:
+            prate = float(str(px.get("rate") or 0).replace(",", ""))
+        except Exception:
+            continue
+        if prate <= 0:
+            continue
+        sell1k = _smm_sell_rate(sv.get("cost_rate", 0), slug)
+        real = (sell1k - prate) / prate * 100
+        kind = "flat" if sv.get("flat_price") else "custom" if sv.get("custom_price") else "pct"
+        stale = kind == "pct" and abs(float(sv.get("cost_rate", 0) or 0) - prate) > 1e-9
+        loss = sell1k <= prate
+        off = abs(real - pct) > 5
+        if kind == "flat":
+            continue   # flat = តម្លៃទាំង order មិនអាចប្រៀបធៀបនឹង rate/1000
+        if loss or stale or (off and kind != "pct"):
+            rows.append((loss, slug, sv, prate, sell1k, real, kind, stale))
+    rows.sort(key=lambda r: (not r[0], r[1]))
+    lines = ["📈 <b>Profit Check</b>", f"គោលដៅ Profit: <b>{pct:g}%</b> | ពិនិត្យ: <b>{total}</b> service | ខុស: <b>{len(rows)}</b>"]
+    for loss, slug, sv, prate, sell1k, real, kind, stale in rows[:25]:
+        plat = _svc_product_label(slug, sv)[0]
+        tag = "🚨 ខាត" if loss else ("🔄 cost ចាស់" if stale else "⚠️ ≠ %")
+        lines.append(f"{tag} <b>{sv.get('label', slug)}</b>{' ('+plat+')' if plat else ''}\n   panel <code>{prate:g}</code> | លក់ <code>{sell1k:g}</code> | ពិត <b>{real:.1f}%</b> [{kind}]")
+    if len(rows) > 25: lines.append(f"… និង {len(rows)-25} ទៀត")
+    for e in errs: lines.append(f"⚠️ {e}")
+    if not rows and not errs: lines.append("✅ គ្រប់ service តាម Profit % ដែលកំណត់")
+    kb = None
+    if any(r[7] for r in rows):
+        kb = InlineKeyboardMarkup()
+        kb.add(InlineKeyboardButton("🔄 Sync cost ទាំងអស់ទៅ panel (តម្លៃលក់នឹងប្តូរ)", callback_data="svcmargin:sync"))
+    bot.send_message(message.chat.id, "\n".join(lines), parse_mode="HTML", reply_markup=kb)
+
+@bot.callback_query_handler(func=lambda c: c.data == "svcmargin:sync")
+def cb_svcmargin_sync(call):
+    uid = call.message.chat.id
+    if uid != ADMIN_ID:
+        bot.answer_callback_query(call.id); return
+    bot.answer_callback_query(call.id, "កំពុង Sync…")
+    n, lists = 0, {}
+    for slug, sv in list(smm_services.items()):
+        if not isinstance(sv, dict) or sv.get("manual") or not sv.get("api_id") or sv.get("flat_price") or sv.get("custom_price") or _is_fox_service_slug(slug, sv):
+            continue
+        pid, _p = _prov_get(sv.get("provider_id") or None)
+        if pid not in lists:
+            lst = _smm_panel_list(pid)
+            lists[pid] = None if lst is None else {str(x.get("service")): x for x in lst if isinstance(x, dict)}
+        if lists[pid] is None:
+            continue
+        px = lists[pid].get(str(sv.get("api_id")))
+        if not px:
+            continue
+        try:
+            prate = float(str(px.get("rate") or 0).replace(",", ""))
+        except Exception:
+            continue
+        if prate > 0 and abs(float(sv.get("cost_rate", 0) or 0) - prate) > 1e-9:
+            sv["cost_rate"] = px.get("rate"); n += 1
+    if n:
+        _save(SMM_SVC_FILE, smm_services)
+    bot.send_message(uid, f"✅ Sync cost_rate: <b>{n}</b> service (តម្លៃលក់ = cost × (1+{_smm_profit_pct():g}%))", parse_mode="HTML")
 
 @bot.message_handler(commands=["smmfix"])
 def cmd_smmfix(message):
