@@ -10192,6 +10192,42 @@ def _tkpa_menu(uid):
                           "Code នីមួយៗ អាចប្រើបាន ១ ដង/1 User",
                      parse_mode="HTML", reply_markup=kb)
 
+@bot.message_handler(commands=["smmcheck"])
+def cmd_smmcheck(message):
+    """Admin: ពិនិត្យ service ក្នុង bot ថា api_id នៅមានលើ SMM panel ឬអត់ (រក "Service not found or inactive")"""
+    if message.chat.id != ADMIN_ID: return
+    lists, errs = {}, []
+    bad = []
+    total = 0
+    for slug, sv in list(smm_services.items()):
+        if not isinstance(sv, dict) or sv.get("manual") or not sv.get("api_id"):
+            continue
+        total += 1
+        pid, prov = _prov_get(sv.get("provider_id") or None)
+        if not _prov_ready(prov):
+            bad.append((slug, sv, "provider មិនទាន់ភ្ជាប់")); continue
+        if pid not in lists:
+            try:
+                r = http.post(prov["url"], data={"key": prov["key"], "action": "services"}, timeout=40)
+                d = r.json()
+                if isinstance(d, dict):
+                    errs.append(f"{prov.get('name', pid)}: {d.get('error') or 'format ខុស'}"); lists[pid] = None
+                else:
+                    lists[pid] = {str(x.get("service")) for x in d if isinstance(x, dict)}
+            except Exception as e:
+                errs.append(f"{prov.get('name', pid)}: {e}"); lists[pid] = None
+        ids = lists[pid]
+        if ids is not None and str(sv.get("api_id")) not in ids:
+            bad.append((slug, sv, "មិនមានលើ panel (ID ខុស ឬត្រូវបានលុប/បិទ)"))
+    lines = ["🔎 <b>SMM Service Check</b>", f"ពិនិត្យ: <b>{total}</b> service | មានបញ្ហា: <b>{len(bad)}</b>"]
+    for slug, sv, why in bad[:40]:
+        lines.append(f"❌ <b>{sv.get('label', slug)}</b> — API ID <code>{sv.get('api_id')}</code>\n   <i>{why}</i>")
+    if len(bad) > 40: lines.append(f"… និង {len(bad)-40} ទៀត")
+    for e in errs: lines.append(f"⚠️ {e}")
+    if not bad and not errs: lines.append("✅ Service ទាំងអស់មាននៅលើ panel")
+    else: lines.append("\nកែ API ID ក្នុង Admin → SMM Services ឬបិទ service នោះ។")
+    bot.send_message(message.chat.id, "\n".join(lines), parse_mode="HTML")
+
 @bot.message_handler(commands=["smmfix"])
 def cmd_smmfix(message):
     if message.chat.id != ADMIN_ID: return
