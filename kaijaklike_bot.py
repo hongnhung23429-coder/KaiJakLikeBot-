@@ -10340,6 +10340,8 @@ def _svcfix_apply(slug, new_id):
         return False, f"ID <code>{new_id}</code> មិនមានលើ panel"
     old = sv.get("api_id")
     old_rate = float(sv.get("cost_rate", 0) or 0)
+    sv["id_changed_ts"] = int(time.time())
+    sv["old_api_id"] = old
     sv["api_id"] = str(new_id) if not isinstance(old, int) else (int(new_id) if str(new_id).isdigit() else str(new_id))
     for k_ in ("min", "max"):
         if info.get(k_):
@@ -10413,6 +10415,68 @@ def cb_svcfix(call):
         ok, msg = _svcfix_apply(slug, parts[3])
         bot.answer_callback_query(call.id, "✅ បានកែ" if ok else "❌ មិនបាន", show_alert=not ok)
         bot.send_message(uid, msg, parse_mode="HTML")
+
+def _svc_pct_status(slug, sv, panel_map):
+    """ត្រឡប់ (icon, text) ថា service នេះតម្លៃលក់តាម Profit % ដែលកំណត់ឬអត់"""
+    pct = _smm_profit_pct()
+    px = (panel_map or {}).get(str(sv.get("api_id")))
+    if panel_map is None:
+        return "❔", "ទាញ list ពី panel មិនបាន"
+    if not px:
+        return "❌", "API ID មិនមានលើ panel (/smmcheck)"
+    try:
+        prate = float(str(px.get("rate") or 0).replace(",", ""))
+    except Exception:
+        return "❔", "panel rate មិនស្គាល់"
+    cost = float(sv.get("cost_rate", 0) or 0)
+    sell1k = _smm_sell_rate(cost, slug)
+    real = ((sell1k - prate) / prate * 100) if prate > 0 else 0.0
+    base = f"panel <code>{prate:g}</code> | cost_rate <code>{cost:g}</code> | លក់ <code>{sell1k:g}</code>/1000 | Profit ពិត <b>{real:.1f}%</b> (គោលដៅ {pct:g}%)"
+    if sv.get("flat_price"):
+        return "ℹ️", f"តម្លៃថេរ (flat) — មិនតាម %។ {base}"
+    if sv.get("custom_price"):
+        return ("🚨" if sell1k <= prate else "ℹ️"), f"តម្លៃកំណត់ដោយដៃ (custom) — មិនតាម %។ {base}"
+    if abs(cost - prate) > 1e-9:
+        return "❌", f"cost_rate មិនទាន់ដូរតាម panel → តម្លៃមិនតាម %។ {base}"
+    if sell1k <= prate:
+        return "🚨", f"ខាត! {base}"
+    if abs(real - pct) > 1:
+        return "⚠️", f"Profit ពិតខុសពី % បន្តិច (rounding?)។ {base}"
+    return "✅", f"តាម Profit % ត្រឹមត្រូវ។ {base}"
+
+@bot.message_handler(commands=["smmchanged", "smmprice"])
+def cmd_smmchanged(message):
+    """Admin: ពិនិត្យថា service ដែលបានដូរ ID តម្លៃបានដូរតាម Profit % ឬអត់។
+    /smmchanged → service ដែលបានដូរ ID តាម bot · /smmchanged <API ID ឬឈ្មោះ> → ពិនិត្យ service ណាមួយ"""
+    if message.chat.id != ADMIN_ID: return
+    parts = (message.text or "").split(maxsplit=1)
+    q = parts[1].strip().lower() if len(parts) > 1 else ""
+    if q:
+        items = [(sl, sv) for sl, sv in smm_services.items() if isinstance(sv, dict) and not sv.get("manual") and sv.get("api_id")
+                 and (q == str(sv.get("api_id")).lower() or q in str(sv.get("label", "")).lower() or q in sl.lower())]
+        head = f"🔎 <b>ពិនិត្យតម្លៃ: {q}</b>"
+    else:
+        items = [(sl, sv) for sl, sv in smm_services.items() if isinstance(sv, dict) and sv.get("id_changed_ts")]
+        items.sort(key=lambda x: -x[1].get("id_changed_ts", 0))
+        head = "🔎 <b>Service ដែលបានដូរ ID (ពិនិត្យតម្លៃតាម %)</b>"
+    if not items:
+        bot.send_message(message.chat.id, head + ("\nរកមិនឃើញ service ត្រូវនឹងពាក្យនេះ" if q else
+                         "\nមិនទាន់មាន service ណាដូរ ID តាមប៊ូតុង bot ទេ។ ប្រើ <code>/smmchanged &lt;API ID ឬឈ្មោះ&gt;</code> ដើម្បីពិនិត្យ service ណាក៏បាន ឬ /smmmargin សម្រាប់ទាំងអស់។"),
+                         parse_mode="HTML"); return
+    maps = {}
+    lines = [head, f"បានរក: <b>{len(items)}</b>" + (" (បង្ហាញ 15 ដំបូង)" if len(items) > 15 else "")]
+    for slug, sv in items[:15]:
+        pid, _p = _prov_get(sv.get("provider_id") or None)
+        if pid not in maps:
+            lst = _smm_panel_list(pid)
+            maps[pid] = None if lst is None else {str(x.get("service")): x for x in lst if isinstance(x, dict)}
+        icon, txt = _svc_pct_status(slug, sv, maps[pid])
+        plat = _svc_product_label(slug, sv)[0]
+        chg = ""
+        if sv.get("id_changed_ts"):
+            chg = f"\n   🆔 {sv.get('old_api_id')} → {sv.get('api_id')} ({datetime.datetime.fromtimestamp(sv['id_changed_ts']).strftime('%d/%m %H:%M')})"
+        lines.append(f"{icon} <b>{sv.get('label', slug)}</b>{' ('+plat+')' if plat else ''}{chg}\n   {txt}")
+    bot.send_message(message.chat.id, "\n".join(lines), parse_mode="HTML")
 
 @bot.message_handler(commands=["smmmargin"])
 def cmd_smmmargin(message):
