@@ -48,3 +48,6 @@ The bot checks every API service against its panel (at start + every 6h, `SVC_CH
 
 ### Profit check (`/smmmargin`)
 Compares each API service's panel rate with the selling rate vs the global profit %. Flags losses, stale `cost_rate`, and custom prices far from target; a button syncs `cost_rate` to the panel (selling price then follows cost × (1+profit%)). When a service ID is changed through the alert buttons, `cost_rate` is updated automatically for %-priced services (flat/custom prices are left alone and the real margin is shown).
+
+### Auto-price (`/autoprice`)
+Every `AUTOPRICE_INTERVAL` seconds (default 3600) the bot reads each API service's rate from its panel and sets `cost_rate` to it, so the selling price = panel cost × (1 + Profit %) follows the panel automatically. Only %-priced services are touched (not flat / custom / Fox / manual). Admin gets a summary of each change. `/autoprice on|off|up|both|now|status` (`up` = only raise prices, never lower).

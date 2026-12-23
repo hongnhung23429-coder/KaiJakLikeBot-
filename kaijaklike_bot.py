@@ -10416,6 +10416,100 @@ def cb_svcfix(call):
         bot.answer_callback_query(call.id, "✅ បានកែ" if ok else "❌ មិនបាន", show_alert=not ok)
         bot.send_message(uid, msg, parse_mode="HTML")
 
+# ── Auto-price: តម្លៃលក់ឡើង/ចុះតាម panel ស្វ័យប្រវត្តិ (cost_rate ← panel rate; លក់ = cost × (1+Profit%)) ──
+AUTOPRICE_FILE = _dpath("smm_autoprice.json")
+autoprice_cfg = _load(AUTOPRICE_FILE, {"enabled": True, "mode": "both"})   # mode: both | up
+AUTOPRICE_INTERVAL = int(os.environ.get("AUTOPRICE_INTERVAL", "3600") or 3600)   # default 1h
+_autoprice_lock = threading.Lock()
+
+def _autoprice_run(notify=True):
+    """Sync cost_rate របស់ service តាម % (មិនមែន flat/custom/Fox/manual) ទៅ panel rate បច្ចុប្បន្ន។
+    ត្រឡប់ list ការផ្លាស់ប្តូរ [(slug, label, old_cost, new_cost, old_sell, new_sell)]"""
+    changes, lists = [], {}
+    up_only = autoprice_cfg.get("mode") == "up"
+    with _autoprice_lock:
+        for slug, sv in list(smm_services.items()):
+            if not isinstance(sv, dict) or sv.get("manual") or not sv.get("api_id") or sv.get("flat_price") \
+                    or sv.get("custom_price") or _is_fox_service_slug(slug, sv):
+                continue
+            pid, _p = _prov_get(sv.get("provider_id") or None)
+            if pid not in lists:
+                lst = _smm_panel_list(pid)
+                lists[pid] = None if lst is None else {str(x.get("service")): x for x in lst if isinstance(x, dict)}
+            if lists[pid] is None:
+                continue
+            px = lists[pid].get(str(sv.get("api_id")))
+            if not px:
+                continue
+            try:
+                new = float(str(px.get("rate") or 0).replace(",", ""))
+            except Exception:
+                continue
+            old = float(sv.get("cost_rate", 0) or 0)
+            if new <= 0 or abs(new - old) < 1e-9:
+                continue
+            if up_only and new < old:
+                continue
+            old_sell = _smm_sell_rate(old, slug)
+            sv["cost_rate"] = px.get("rate")
+            changes.append((slug, sv.get("label", slug), old, new, old_sell, _smm_sell_rate(new, slug)))
+        if changes:
+            _save(SMM_SVC_FILE, smm_services)
+    if changes and notify:
+        try:
+            lines = [f"💲 <b>Auto-Price: តម្លៃដូរតាម Panel ({_smm_profit_pct():g}% Profit)</b>", f"ប្តូរ: <b>{len(changes)}</b> service"]
+            for slug, lbl, o, n, os_, ns in changes[:20]:
+                arrow = "📈" if n > o else "📉"
+                plat = _svc_product_label(slug, smm_services.get(slug, {}))[0]
+                lines.append(f"{arrow} <b>{lbl}</b>{' ('+plat+')' if plat else ''}\n   cost {o:g} → {n:g} | លក់/1000 {os_:g} → <b>{ns:g}</b>")
+            if len(changes) > 20:
+                lines.append(f"… និង {len(changes)-20} ទៀត")
+            bot.send_message(ADMIN_ID, "\n".join(lines), parse_mode="HTML")
+        except Exception as e:
+            logger.warning(f"[autoprice notify] {e}")
+    return changes
+
+def _autoprice_watcher():
+    time.sleep(180)
+    while True:
+        try:
+            if autoprice_cfg.get("enabled", True):
+                n = len(_autoprice_run(notify=True))
+                if n:
+                    logger.info(f"[autoprice] updated {n} service(s)")
+        except Exception as e:
+            logger.error(f"[autoprice watcher] {e}")
+        time.sleep(max(300, AUTOPRICE_INTERVAL))
+
+@bot.message_handler(commands=["autoprice"])
+def cmd_autoprice(message):
+    """Admin: /autoprice on|off|up|both|now|status"""
+    if message.chat.id != ADMIN_ID: return
+    parts = (message.text or "").split()
+    arg = parts[1].lower() if len(parts) > 1 else "status"
+    if arg == "on":   autoprice_cfg["enabled"] = True
+    elif arg == "off": autoprice_cfg["enabled"] = False
+    elif arg in ("up", "both"): autoprice_cfg["mode"] = arg
+    if arg in ("on", "off", "up", "both"):
+        _save(AUTOPRICE_FILE, autoprice_cfg)
+    if arg == "now":
+        ch = _autoprice_run(notify=True)
+        if not ch:
+            bot.send_message(message.chat.id, "✅ គ្រប់ service តាម panel រួចហើយ (គ្មានអ្វីត្រូវប្តូរ)")
+        return
+    st = "🟢 បើក" if autoprice_cfg.get("enabled", True) else "🔴 បិទ"
+    md = "ឡើងថ្លៃតែម្យ៉ាង (up)" if autoprice_cfg.get("mode") == "up" else "ឡើង និងចុះ (both)"
+    bot.send_message(message.chat.id, "\n".join([
+        "💲 <b>Auto-Price</b>", f"ស្ថានភាព: {st}", f"របៀប: <b>{md}</b>",
+        f"Profit: <b>{_smm_profit_pct():g}%</b> | ពិនិត្យរៀងរាល់ {AUTOPRICE_INTERVAL//60} នាទី",
+        "ប៉ះពាល់តែ service តម្លៃតាម % (មិនប៉ះ flat / custom / Fox / manual)",
+        "",
+        "<code>/autoprice on</code> · <code>/autoprice off</code>",
+        "<code>/autoprice up</code> — ឡើងថ្លៃតែម្យ៉ាង (មិនចុះ)",
+        "<code>/autoprice both</code> — ឡើង និងចុះតាម panel",
+        "<code>/autoprice now</code> — Sync ឥឡូវ",
+    ]), parse_mode="HTML")
+
 def _svc_pct_status(slug, sv, panel_map):
     """ត្រឡប់ (icon, text) ថា service នេះតម្លៃលក់តាម Profit % ដែលកំណត់ឬអត់"""
     pct = _smm_profit_pct()
@@ -15661,6 +15755,7 @@ if __name__ == "__main__":
     threading.Thread(target=_smm_order_watcher, daemon=True).start()
     threading.Thread(target=_smm_queue_watcher, daemon=True).start()
     threading.Thread(target=_svc_check_watcher, daemon=True).start()
+    threading.Thread(target=_autoprice_watcher, daemon=True).start()
     threading.Thread(target=_daily_report_scheduler, daemon=True).start()
     threading.Thread(target=_disk_watchdog, daemon=True).start()
     threading.Thread(target=_auto_backup_scheduler, daemon=True).start()
