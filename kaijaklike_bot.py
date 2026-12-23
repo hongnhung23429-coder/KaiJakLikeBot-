@@ -3915,9 +3915,100 @@ def _smm_queue_cycle():
     return done
 
 
+# ── Recovery: order ចាស់ដែលជាប់/បរាជ័យពេល SMM panel អស់លុយ (មុន queue ថ្មី) ──
+_SMM_STUCK_STATUSES = ("pending", "queued", "failed", "error", "api_error", "fail", "")
+
+def _smm_recover_candidates():
+    """ត្រឡប់ (stuck, refunded)
+    stuck    = order មិនទាន់សងលុយ មិនមាន api_order_id (user បង់រួច តែមិនបានដាក់ទៅ panel)
+    refunded = order ដែលសងលុយ user រួច (canceled/failed) ដោយសារ panel អស់លុយ — អាច revive បាន"""
+    stuck, refunded = [], []
+    for oid, o in list(smm_orders.items()):
+        if not isinstance(o, dict) or o.get("api_order_id"):
+            continue
+        s_ = smm_services.get(o.get("slug")) if o.get("slug") else None
+        if s_ is None or s_.get("manual"):
+            continue
+        st = str(o.get("status") or "").lower()
+        err = str(o.get("api_last_error") or "")
+        if not o.get("refunded"):
+            if o.get("api_queued") or (st in _SMM_STUCK_STATUSES and _is_provider_balance_error(err)):
+                stuck.append(oid)
+        else:
+            if st in ("canceled", "cancelled", "failed", "error", "refunded") and err and _is_provider_balance_error(err) \
+                    and not o.get("revived_ts"):
+                refunded.append(oid)
+    return stuck, refunded
+
+
+def _smm_recover_stuck():
+    """ដាក់ order ជាប់ (មិនទាន់សងលុយ) ចូល queue ឡើងវិញ។ ត្រឡប់ចំនួន"""
+    stuck, _ = _smm_recover_candidates()
+    n = 0
+    with _smm_queue_lock:
+        for oid in stuck:
+            o = smm_orders.get(oid)
+            if not o or o.get("refunded") or o.get("api_order_id"):
+                continue
+            changed = (not o.get("api_queued")) or str(o.get("status") or "").lower() not in ("pending", "queued")
+            o["api_queued"] = True
+            o["status"] = "pending"
+            o["api_fail_count"] = 0
+            if changed:
+                n += 1
+        if n:
+            _save(SMM_ORD_FILE, smm_orders)
+    return n
+
+
+def _smm_revive_refunded():
+    """Order ដែលសងលុយរួចដោយសារ panel អស់លុយ: ដកលុយ user ម្តងទៀត (តែបើ balance គ្រប់) រួច queue ។
+    ត្រឡប់ (revived, skipped_no_balance)"""
+    _, refunded = _smm_recover_candidates()
+    ok = skip = 0
+    for oid in refunded:
+        o = smm_orders.get(oid)
+        if not o or o.get("revived_ts") or o.get("api_order_id"):
+            continue
+        try:
+            uid = int(o.get("uid"))
+            price = float(o.get("refunded") or o.get("price") or 0)
+        except Exception:
+            continue
+        if price <= 0 or not try_ded_bal(uid, price):
+            skip += 1
+            continue
+        with _smm_queue_lock:
+            o["refunded_before_revive"] = o.get("refunded")
+            o["refunded"] = 0
+            o["api_queued"] = True
+            o["status"] = "pending"
+            o["api_fail_count"] = 0
+            o["revived_ts"] = int(time.time())
+            _save(SMM_ORD_FILE, smm_orders)
+        ok += 1
+        try:
+            bot.send_message(uid, "\n".join([
+                "🔄 <b>Order របស់អ្នកត្រូវបានស្តារឡើងវិញ</b>",
+                f"🆔 <code>{oid}</code>",
+                f"📊 {o.get('label', o.get('slug'))}",
+                f"💰 ដកលុយ <b>${price:.2f}</b> ម្តងទៀត — នឹងដំណើរការស្វ័យប្រវត្តិពេល panel មានលុយ",
+                f"💳 Balance: <b>${bal(uid):.2f}</b>",
+            ]), parse_mode="HTML")
+        except Exception as _e:
+            logger.debug(f"[revive notify] {_e}")
+    return ok, skip
+
+
 def _smm_queue_watcher():
     """Thread លឿន (default ៣០វិ) — ពេល admin ដាក់លុយ panel វិញ order ដែល queue ទុកនឹងចេញស្វ័យប្រវត្តិ
     ក្នុងរយៈពេលខ្លី (មិនចាំ watcher ៣នាទី)។"""
+    try:
+        _n0 = _smm_recover_stuck()      # ពេល bot start: ស្ដារ order ជាប់ពីមុនចូល queue
+        if _n0:
+            logger.info(f"[api_queue] recovered {_n0} stuck order(s) into queue")
+    except Exception as _re:
+        logger.error(f"[api_queue recover] {_re}")
     while True:
         try:
             time.sleep(max(10, SMM_QUEUE_POLL_INTERVAL))
@@ -10100,6 +10191,33 @@ def _tkpa_menu(uid):
                           "៣. User វាយ Code មុនផ្ញើ Link\n\n"
                           "Code នីមួយៗ អាចប្រើបាន ១ ដង/1 User",
                      parse_mode="HTML", reply_markup=kb)
+
+@bot.message_handler(commands=["smmfix"])
+def cmd_smmfix(message):
+    if message.chat.id != ADMIN_ID: return
+    arg = (message.text or "").split(maxsplit=1)[1].strip().lower() if len((message.text or "").split()) > 1 else ""
+    stuck, refunded = _smm_recover_candidates()
+    if arg == "revive":
+        n1 = _smm_recover_stuck()
+        ok, skip = _smm_revive_refunded()
+        try: c = _smm_queue_cycle()
+        except Exception: c = 0
+        bot.send_message(message.chat.id, f"✅ ស្ដារ order ជាប់: <b>{n1}</b>\n🔄 Revive (ដកលុយ user ម្តងទៀត): <b>{ok}</b> | ⏭ លុយ user មិនគ្រប់: <b>{skip}</b>\n📤 ដាក់ទៅ panel ឥឡូវ: <b>{c}</b>", parse_mode="HTML")
+        return
+    if arg == "run":
+        n1 = _smm_recover_stuck()
+        try: c = _smm_queue_cycle()
+        except Exception: c = 0
+        bot.send_message(message.chat.id, f"✅ ស្ដារ order ជាប់ចូល queue: <b>{n1}</b>\n📤 ដាក់ទៅ panel ឥឡូវ: <b>{c}</b>", parse_mode="HTML")
+        return
+    bot.send_message(message.chat.id, "\n".join([
+        "🛠 <b>SMM Recovery</b>",
+        f"• Order ជាប់ (មិនទាន់សងលុយ): <b>{len(stuck)}</b>",
+        f"• Order សងលុយរួចដោយសារ panel អស់លុយ: <b>{len(refunded)}</b>",
+        "",
+        "<code>/smmfix run</code> — ដាក់ order ជាប់ចូល queue ហើយ submit ទៅ panel ប្រសិនបើមានលុយ",
+        "<code>/smmfix revive</code> — ធ្វើដូចខាងលើ + revive order ដែលសងលុយរួច (ដកលុយ user ម្តងទៀត តែបើ balance គ្រប់ ហើយជូនដំណឹង user)",
+    ]), parse_mode="HTML")
 
 @bot.message_handler(commands=["tkpromo"])
 def cmd_tkpromo(message):

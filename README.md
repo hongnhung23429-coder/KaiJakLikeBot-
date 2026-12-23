@@ -38,3 +38,7 @@ BOT_TOKEN, ADMIN_ID, CAMRAPID_API_KEY, ... (មើល `render.yaml`)
 - Admin: `/tkpromo` → ➕ បង្កើត: `CODE VALUE pct|fix USES [DAYS]` (ឧ. `KH10 10 pct 100`, `NEWYEAR 0.50 fix 50 7`)
 - User: ជ្រើស Package TikTok Khmer → ចុច **🎟️ មាន Promo Code?** → វាយ Code → ផ្ញើ Link
 - 1 User ប្រើបាន 1 ដង/Code · សិទ្ធិត្រូវបានដកត្រឡប់ បើ Balance មិនគ្រប់ ឬ Order បរាជ័យ (សងលុយ) · ទិន្នន័យ `smm_tk_promos.json`
+
+### SMM recovery (`/smmfix`, admin only)
+Orders left stuck or refunded because the SMM panel had no funds (before the queue existed) can be recovered:
+`/smmfix` shows counts, `/smmfix run` queues stuck (unrefunded) orders, `/smmfix revive` also revives refunded ones by charging the user again **only if their balance covers it**, and notifies them. Stuck orders are also re-queued automatically on bot start.
