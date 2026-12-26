@@ -7215,6 +7215,7 @@ def _process_deposit(uid, uid_str, amount, promo_code=None, method=None):
     khpay_ok    = has_khpay() and is_pay_method_enabled("khpay")
     rielpay_ok  = has_rielpay() and is_pay_method_enabled("rielpay")
     khqrpay_ok  = has_khqrpay() and is_pay_method_enabled("khqrpay")
+    dalo_ok     = has_dalo() and is_pay_method_enabled("dalo")
     jla_ok      = has_jla() and is_pay_method_enabled("jla")
     payway_ok   = payway_usable_for(uid) and is_pay_method_enabled("payway")
     # Clone កំណត់ pay_method តែមួយ → ចូលចិត្ត method នោះ ប៉ុន្តែបើមិន ready រក fallback
