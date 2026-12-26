@@ -425,6 +425,11 @@ KHQRPAY_API_KEY    = os.getenv("KHQRPAY_API_KEY", "")
 KHQRPAY_BASE_URL   = os.getenv("KHQRPAY_BASE_URL", "https://khqrpay.dev").rstrip("/")
 KHQRPAY_TIMEOUT    = int(os.getenv("KHQRPAY_TIMEOUT", "35") or 35)
 
+# ── Dalo (dalodesk.com) — shown in UI as "ABA PayWay" ──
+DALO_API_KEY       = os.getenv("DALO_API_KEY", "")
+DALO_BASE_URL      = os.getenv("DALO_BASE_URL", "https://dalodesk.com").rstrip("/")
+DALO_TIMEOUT       = int(os.getenv("DALO_TIMEOUT", "35") or 35)
+
 # ── JLA Payway (payway.jlastore.com) — free wrapper over YOUR ABA PayWay link ──
 # Admin អាចបំពេញ link ក្នុង bot (Settings) — env JLA_ABA_DATA ជា fallback
 JLA_ABA_DATA       = os.getenv("JLA_ABA_DATA", "")
@@ -546,6 +551,7 @@ PAYWAY_CFG_FILE = _dpath("smm_payway.json")
 KHPAY_CFG_FILE  = _dpath("smm_khpay.json")
 RIELPAY_CFG_FILE = _dpath("smm_rielpay.json")
 KHQRPAY_CFG_FILE = _dpath("smm_khqrpay.json")
+DALO_CFG_FILE = _dpath("smm_dalo.json")  # Dalo API → UI name "ABA PayWay"
 JLA_CFG_FILE     = _dpath("smm_jla.json")  # {aba_data: "https://link.payway.com.kh/..."}
 WEBHOOK_CFG_FILE = _dpath("smm_webhook.json")
 PAYTOGGLE_CFG_FILE = _dpath("smm_paytoggle.json")   # បិទ/បើក វិធីទូទាត់ម្តងៗ (v13)
@@ -1487,9 +1493,10 @@ aba_cfg      = _load(ABA_CFG_FILE, {"key": "", "merchant_id": ""})  # live-edita
 khpay_cfg    = _load(KHPAY_CFG_FILE, {"key": "", "merchant_id": ""})
 rielpay_cfg  = _load(RIELPAY_CFG_FILE, {"key": ""})
 khqrpay_cfg  = _load(KHQRPAY_CFG_FILE, {"key": ""})
+dalo_cfg     = _load(DALO_CFG_FILE, {"key": ""})
 jla_cfg      = _load(JLA_CFG_FILE, {"aba_data": ""})
 webhook_cfg  = _load(WEBHOOK_CFG_FILE, {"url": ""})              # live-editable CamRapidPay webhook URL
-paytoggle_cfg= _load(PAYTOGGLE_CFG_FILE, {"camrapid_enabled": False, "jla_enabled": True, "aba_enabled": True, "khpay_enabled": True, "rielpay_enabled": True, "khqrpay_enabled": True})  # បិទ/បើក វិធីទូទាត់ (v13)
+paytoggle_cfg= _load(PAYTOGGLE_CFG_FILE, {"camrapid_enabled": False, "jla_enabled": True, "aba_enabled": True, "khpay_enabled": True, "rielpay_enabled": True, "khqrpay_enabled": True, "dalo_enabled": True})  # បិទ/បើក វិធីទូទាត់ (v13)
 paytoggle_cfg["camrapid_enabled"] = False  # hard-disable CamRapidPay
 
 
@@ -1516,6 +1523,9 @@ def _sync_payment_keys_from_env():
         changed = True
     # បើ PAY_METHOD កំណត់ method តែមួយ → បើក toggle នោះ
     pref = (os.getenv("PAY_METHOD") or "auto").strip().lower()
+    if DALO_API_KEY and not (dalo_cfg.get("key") or "").strip():
+        dalo_cfg["key"] = DALO_API_KEY
+
     if pref == "khpay":
         paytoggle_cfg["khpay_enabled"] = True
         paytoggle_cfg["camrapid_enabled"] = False
@@ -1583,6 +1593,13 @@ def _effective_khqrpay_key():
 def has_khqrpay():
     return bool(_effective_khqrpay_key())
 
+def _effective_dalo_key():
+    """Runtime Dalo (ABA PayWay) key: admin setting first, then env."""
+    return (dalo_cfg.get("key") or DALO_API_KEY or "").strip()
+
+def has_dalo():
+    return bool(_effective_dalo_key())
+
 def has_rielpay():
     """True if RielPay API key is configured (rielpays.com)."""
     return bool(_effective_rielpay_key())
@@ -1647,7 +1664,7 @@ def _log_payment_startup():
 
 
 
-PAY_METHOD_LABELS = {"jla": "💳 JLA Payway (ABA link)", "aba": "💳 ABA PayWay (KS)", "khpay": "💠 KHPAY", "rielpay": "💳 ABA PayWay", "khqrpay": "💳 ABA PayWay (KHQRPay)", "payway": "🏦 ABA PayWay (Official)", "kqp": "💳 KHQR PAY"}  # rielpay = user-facing ABA
+PAY_METHOD_LABELS = {"dalo": "💳 ABA PayWay", "jla": "💳 JLA Payway (ABA link)", "aba": "💳 ABA PayWay (KS)", "khpay": "💠 KHPAY", "rielpay": "💳 ABA PayWay (Riel)", "khqrpay": "💳 ABA PayWay (KHQRPay)", "payway": "🏦 ABA PayWay (Official)", "kqp": "💳 KHQR PAY"}  # dalo = Dalo/dalodesk shown as ABA PayWay
 
 def is_pay_method_enabled(method):
     """True បើ admin មិនទាន់បិទវិធីទូទាត់នេះទេ។
@@ -1673,6 +1690,8 @@ def _paytoggle_status_lines():
             configured = has_rielpay()
         elif method == "khqrpay":
             configured = has_khqrpay()
+        elif method == "dalo":
+            configured = has_dalo()
         elif method == "payway":
             configured = bool(_pw and _pw.is_ready())
         elif method == "kqp":
@@ -6077,6 +6096,10 @@ def _send_deposit_qr(uid, amount, promo_code=None, label="💸 ដាក់ល�
         _send_deposit_qr_jla(uid, amount, promo_code_name=promo_code_name, bonus=bonus,
                              promo_bonus=promo_bonus, auto_bonus=auto_bonus)
         return
+    if method == "dalo":
+        _send_deposit_qr_dalo(uid, amount, promo_code_name=promo_code_name, bonus=bonus,
+                              promo_bonus=promo_bonus, auto_bonus=auto_bonus)
+        return
     if method == "khqrpay":
         _send_deposit_qr_khqrpay(uid, amount, promo_code_name=promo_code_name, bonus=bonus,
                                  promo_bonus=promo_bonus, auto_bonus=auto_bonus)
@@ -6744,6 +6767,149 @@ def _khqrpay_check(payment_id) -> bool:
         return False
 
 
+_last_dalo_error = ""
+
+def _dalo_create(uid, amount, description="Deposit"):
+    """POST https://dalodesk.com/v1/payments — Bearer dk_live_/dk_test_ (UI: ABA PayWay)."""
+    global _last_dalo_error
+    try:
+        import dalo_pay as _dalo
+        data = _dalo.create_payment(
+            _effective_dalo_key(),
+            amount,
+            uid=uid,
+            description=description,
+        )
+        if not data:
+            _last_dalo_error = getattr(_dalo, "LAST_ERROR", "") or "create failed"
+            return None
+        _last_dalo_error = ""
+        return data
+    except Exception as e:
+        _last_dalo_error = f"{type(e).__name__}: {e}"
+        logger.error(f"[dalo_create] {e}")
+        return None
+
+
+def _dalo_check(payment_id) -> bool:
+    try:
+        import dalo_pay as _dalo
+        return _dalo.check_paid(_effective_dalo_key(), payment_id)
+    except Exception as e:
+        logger.debug(f"[dalo_check] {e}")
+        return False
+
+
+def _send_deposit_qr_dalo(uid, amount, promo_code_name=None, bonus=0.0, promo_bonus=0.0, auto_bonus=0.0):
+    """Create Dalo KHQR and send as ABA PayWay — auto-credit when paid."""
+    uid_str = str(uid)
+    _gen_msg = None
+    try:
+        _gen_msg = bot.send_message(uid, "⏳ <b>កំពុងបង្កើត QR (ABA PayWay)...</b>", parse_mode="HTML")
+    except Exception:
+        pass
+
+    data = _dalo_create(uid, amount, description=f"Kai deposit uid={uid}")
+    if _gen_msg:
+        try:
+            bot.delete_message(uid, _gen_msg.message_id)
+        except Exception:
+            pass
+    if not data:
+        err = globals().get("_last_dalo_error") or "unknown"
+        bot.send_message(
+            uid,
+            "⚠️ <b>មិនអាចបង្កើត QR (ABA PayWay) បានទេ</b>\n"
+            "សូមទាក់ទង Admin ឬព្យាយាមម្តងទៀត។",
+            parse_mode="HTML",
+        )
+        try:
+            pnotify(
+                f"⚠️ <b>ABA PayWay (Dalo) QR បរាជ័យ</b>\n👤 <code>{uid_str}</code> — ${amount:.2f}\n"
+                f"🔎 <code>{_tg_escape(str(err), 350)}</code>"
+            )
+        except Exception:
+            pass
+        return
+
+    payment_id = str(data.get("id") or "")
+    qr_string = data.get("qr_string") or ""
+    reference = payment_id or f"DALO{uid}_{int(time.time())}"
+    dep_id = f"dep_{uid}_{int(time.time())}"
+    smm_deps[dep_id] = {
+        "uid": uid_str,
+        "amount": amount,
+        "status": "pending",
+        "bonus": bonus,
+        "promo_bonus": promo_bonus,
+        "auto_bonus": auto_bonus,
+        "promo": promo_code_name or "",
+        "reference": reference,
+        "payment_url": data.get("checkout_url") or "",
+        "method": "dalo",
+        "created_ts": time.time(),
+    }
+    _save(SMM_DEP_FILE, smm_deps)
+
+    bonus_bits = []
+    if promo_bonus > 0:
+        bonus_bits.append(f"🎟️ Promo Bonus: <b>+${promo_bonus:.2f}</b>")
+    if auto_bonus > 0:
+        bonus_bits.append(f"🎁 Auto Bonus: <b>+${auto_bonus:.2f}</b>")
+    bonus_txt = ("\n" + "\n".join(bonus_bits)) if bonus_bits else ""
+    ref_short = reference[-14:] if len(reference) > 14 else reference
+    caption = (
+        f"💳 <b>ដាក់លុយ — ABA PayWay</b>\n━━━━━━━━━━━━━━━━━━\n"
+        f"💰 ចំនួន: <b>${amount:.2f}</b>{bonus_txt}\n"
+        f"🔖 Ref: <code>{ref_short}</code>\n"
+        f"⏱ ផុតកំណត់: ~5 នាទី\n━━━━━━━━━━━━━━━━━━\n"
+        f"📱 ស្កេនជាមួយ ABA, ACLEDA, Wing ឬធនាគារណាមួយ\n"
+        f"✅ បង់រួច Balance ចូលស្វ័យប្រវត្តិ"
+    )
+
+    photo_sent = False
+    if qr_string:
+        try:
+            fn = globals().get("build_qr_image") or globals().get("_build_qr_image")
+            if fn:
+                buf = fn(qr_string, amount=amount, ref=ref_short, label=None)
+            else:
+                import qrcode as _qr
+                buf = io.BytesIO()
+                _qr.make(qr_string).save(buf, format="PNG")
+            if hasattr(buf, "seek"):
+                buf.seek(0)
+            bot.send_photo(uid, buf, caption=caption, parse_mode="HTML")
+            photo_sent = True
+        except Exception as e:
+            logger.warning(f"[dalo] qr: {e}")
+    if not photo_sent:
+        url = data.get("checkout_url") or data.get("qr_image_url") or ""
+        kb = None
+        if str(url).startswith("http"):
+            kb = InlineKeyboardMarkup()
+            kb.add(InlineKeyboardButton("💳 បង់ប្រាក់ (ABA PayWay)", url=url))
+        bot.send_message(uid, caption, parse_mode="HTML", reply_markup=kb)
+
+    try:
+        pnotify(
+            f"🆕 <b>ABA PayWay QR (Dalo)</b>\n👤 <code>{uid_str}</code> — ${amount:.2f}\n🔖 <code>{reference}</code>"
+        )
+    except Exception:
+        pass
+    try:
+        import threading as _th
+        _th.Thread(
+            target=_watch_deposit,
+            args=(uid, uid_str, dep_id, amount, reference),
+            kwargs={"checker": _dalo_check},
+            daemon=True,
+        ).start()
+    except Exception as e:
+        logger.warning(f"[dalo] watch: {e}")
+
+
+
 def _send_deposit_qr_khqrpay(uid, amount, promo_code_name=None, bonus=0.0, promo_bonus=0.0, auto_bonus=0.0):
     """Create a KHQRPay KHQR and send it to the user — auto-credit when paid."""
     uid_str = str(uid)
@@ -7076,6 +7242,7 @@ def _process_deposit(uid, uid_str, amount, promo_code=None, method=None):
         if aba_ok:      available.append(("aba", "💳 ABA PayWay · Auto QR", "primary"))
         if khpay_ok:    available.append(("khpay", "💠 KHPAY · Auto QR", "progress"))
         if rielpay_ok:  available.append(("rielpay", "💳 ABA PayWay · Auto QR", "primary"))
+        if dalo_ok:     available.append(("dalo", "💳 ABA PayWay · Auto QR", "primary"))
         if khqrpay_ok:  available.append(("khqrpay", "💳 ABA PayWay · Auto QR", "primary"))
         if payway_ok:   available.append(("payway", "🏦 ABA PayWay Official · KHQR", "active"))
         try:
@@ -7335,6 +7502,32 @@ def cb_set_khqrpay(call):
         bot.send_message(uid, "🔑 <b>ផ្ញើ KHQRPay Secret Key</b>\n"
                               "ចាប់ផ្តើមដោយ <code>kp_live_</code> ឬ <code>kp_test_</code>\n"
                               "➖ ផ្ញើ <code>-</code> ដើម្បីលុប", parse_mode="HTML")
+        return
+
+
+@bot.callback_query_handler(func=lambda c: c.data and c.data.startswith("set_dalo:"))
+def cb_set_dalo(call):
+    uid = call.message.chat.id
+    if uid != ADMIN_ID:
+        bot.answer_callback_query(call.id, "🚫"); return
+    action = call.data.split(":", 1)[1]
+    if action == "clear":
+        dalo_cfg["key"] = ""
+        _save(DALO_CFG_FILE, dalo_cfg)
+        bot.answer_callback_query(call.id, "✅ លុប Key ហើយ")
+        bot.send_message(uid, "✅ ABA PayWay (Dalo) Key លុបហើយ", reply_markup=admin_settings_kb())
+        return
+    if action == "edit":
+        waiting[uid] = "set_dalo_key"
+        bot.answer_callback_query(call.id)
+        bot.send_message(
+            uid,
+            "🔑 <b>ផ្ញើ ABA PayWay (Dalo) API Key</b>\n"
+            "ចាប់ផ្តើមដោយ <code>dk_live_</code> ឬ <code>dk_test_</code>\n"
+            "ពី <code>dalodesk.com</code> → API & webhooks\n"
+            "➖ ផ្ញើ <code>-</code> ដើម្បីលុប",
+            parse_mode="HTML",
+        )
         return
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("paytoggle:"))
@@ -13810,6 +14003,23 @@ def handle_msg(message):
                 "🔀 បើក/បិទ នៅ «វិធីទូទាត់»",
                 parse_mode="HTML", reply_markup=kb2); return
 
+        if text == "💳 ABA PayWay (Dalo)":
+            if uid != ADMIN_ID:
+                bot.send_message(uid, "🚫 Master Admin only!", reply_markup=sub_admin_kb()); return
+            cur = _effective_dalo_key()
+            masked = (cur[:8] + "..." + cur[-4:]) if len(cur) > 12 else (("*" * len(cur)) if cur else "(មិនទាន់កំណត់)")
+            kb2 = InlineKeyboardMarkup()
+            kb2.add(InlineKeyboardButton("✏️ បំពេញ / ប្តូរ API Key", callback_data="set_dalo:edit", color="progress"))
+            kb2.add(InlineKeyboardButton("🗑 លុប Key", callback_data="set_dalo:clear", color="danger"))
+            bot.send_message(uid,
+                "💳 <b>ABA PayWay (Dalo / dalodesk.com)</b>\n━━━━━━━━━━━━━━━━━━\n"
+                f"🔑 Key: <code>{masked}</code>\n"
+                "📌 យក API Key ពី <code>dalodesk.com</code> → API & webhooks\n"
+                "   (<code>dk_live_...</code> ឬ <code>dk_test_...</code>)\n"
+                "💰 លុយចូល ABA account របស់អ្នកផ្ទាល់ (Dalo មិនកាន់លុយ)\n"
+                "🔀 បើក/បិទ នៅ «វិធីទូទាត់» — ឈ្មោះបង្ហាញ: <b>ABA PayWay</b>",
+                parse_mode="HTML", reply_markup=kb2); return
+
         if text == "🔑 RielPay API (ABA)":
             if uid != ADMIN_ID:
                 bot.send_message(uid, "🚫 Master Admin only!", reply_markup=sub_admin_kb()); return
@@ -14051,6 +14261,33 @@ def handle_msg(message):
                                       "បើកវិធីនៅ «🔀 វិធីទូទាត់» បើនៅបិទ",
                                  parse_mode="HTML", reply_markup=admin_settings_kb())
             return
+        if step == "set_dalo_key":
+            waiting.pop(uid, None)
+            k = text.strip()
+            try:
+                bot.delete_message(uid, message.message_id)
+            except Exception:
+                pass
+            if k == "-":
+                dalo_cfg["key"] = ""
+                _save(DALO_CFG_FILE, dalo_cfg)
+                bot.send_message(uid, "✅ ABA PayWay (Dalo) Key លុបហើយ!", reply_markup=admin_settings_kb())
+            elif len(k) < 12:
+                bot.send_message(uid, "❌ Key ខ្លីពេក!", reply_markup=admin_settings_kb())
+            else:
+                dalo_cfg["key"] = k
+                _save(DALO_CFG_FILE, dalo_cfg)
+                mode = "TEST" if k.startswith("dk_test_") else "LIVE"
+                bot.send_message(
+                    uid,
+                    f"✅ <b>ABA PayWay (Dalo) Key រក្សាទុក!</b> ({mode})\n"
+                    f"🔑 <code>{k[:8]}...{k[-4:]}</code>\n"
+                    "បើកវិធីនៅ «🔀 វិធីទូទាត់» បើនៅបិទ — User ឃើញឈ្មោះ <b>ABA PayWay</b>",
+                    parse_mode="HTML",
+                    reply_markup=admin_settings_kb(),
+                )
+            return
+
         if step == "set_rielpay_key" or (isinstance(step, dict) and step.get("step") == "set_rielpay_key"):
             waiting.pop(uid, None)
             if text.strip() == "-":
