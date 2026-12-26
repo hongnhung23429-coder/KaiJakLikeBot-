@@ -6858,12 +6858,17 @@ def _send_deposit_qr_dalo(uid, amount, promo_code_name=None, bonus=0.0, promo_bo
         bonus_bits.append(f"🎁 Auto Bonus: <b>+${auto_bonus:.2f}</b>")
     bonus_txt = ("\n" + "\n".join(bonus_bits)) if bonus_bits else ""
     ref_short = reference[-14:] if len(reference) > 14 else reference
+    aba_link = _aba_mobile_https_link(qr_string) if qr_string else None
+    kb_pay = None
+    if aba_link:
+        kb_pay = InlineKeyboardMarkup()
+        kb_pay.add(InlineKeyboardButton("🏦 OPEN ABA Mobile", url=aba_link, color="active"))
     caption = (
         f"💳 <b>ដាក់លុយ — ABA PayWay</b>\n━━━━━━━━━━━━━━━━━━\n"
         f"💰 ចំនួន: <b>${amount:.2f}</b>{bonus_txt}\n"
         f"🔖 Ref: <code>{ref_short}</code>\n"
         f"⏱ ផុតកំណត់: ~5 នាទី\n━━━━━━━━━━━━━━━━━━\n"
-        f"📱 ស្កេនជាមួយ ABA, ACLEDA, Wing ឬធនាគារណាមួយ\n"
+        f"📱 ស្កេនជាមួយ ABA, ACLEDA, Wing ឬចុច «OPEN ABA Mobile»\n"
         f"✅ បង់រួច Balance ចូលស្វ័យប្រវត្តិ"
     )
 
@@ -6879,15 +6884,16 @@ def _send_deposit_qr_dalo(uid, amount, promo_code_name=None, bonus=0.0, promo_bo
                 _qr.make(qr_string).save(buf, format="PNG")
             if hasattr(buf, "seek"):
                 buf.seek(0)
-            bot.send_photo(uid, buf, caption=caption, parse_mode="HTML")
+            bot.send_photo(uid, buf, caption=caption, parse_mode="HTML", reply_markup=kb_pay)
             photo_sent = True
         except Exception as e:
             logger.warning(f"[dalo] qr: {e}")
     if not photo_sent:
         url = data.get("checkout_url") or data.get("qr_image_url") or ""
-        kb = None
+        kb = kb_pay
         if str(url).startswith("http"):
-            kb = InlineKeyboardMarkup()
+            if kb is None:
+                kb = InlineKeyboardMarkup()
             kb.add(InlineKeyboardButton("💳 បង់ប្រាក់ (ABA PayWay)", url=url))
         bot.send_message(uid, caption, parse_mode="HTML", reply_markup=kb)
 
