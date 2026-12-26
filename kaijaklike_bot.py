@@ -7793,6 +7793,7 @@ def admin_settings_kb():
            KeyboardButton("🔑 RielPay API (ABA)", color="progress"))
     kb.row(KeyboardButton("🏦 ABA PayWay Official", color="active"),
            KeyboardButton("💠 KHQRPay Key", color="progress"))
+    kb.row(KeyboardButton("💳 ABA PayWay (Dalo)", color="primary"))
     kb.row(KeyboardButton("🔀 វិធីទូទាត់", color="progress"))
     kb.row(KeyboardButton("⏳ QR Cooldown", color="progress"))
     kb.row(KeyboardButton("💬 Chat Assistant", color="progress"))
