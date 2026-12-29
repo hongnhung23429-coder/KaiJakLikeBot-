@@ -5061,58 +5061,342 @@ def _icon(currency):
     return patch.resize((d, d), Image.LANCZOS)
 
 
+# Embedded wordmark keeps the bot self-contained, including cloned single-file bots.
+_KAI_KHQR_WORDMARK = (
+    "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"
+    "gg=="
+)
+
+def _kai_gradient(size, start=(0, 242, 234), end=(255, 0, 80)):
+    w, h = size
+    t = np.linspace(0, 1, w, dtype=np.float32)[None, :, None]
+    a = np.array(start, dtype=np.float32)
+    b = np.array(end, dtype=np.float32)
+    row = (a + (b - a) * t).astype(np.uint8)
+    return Image.fromarray(np.repeat(row, h, axis=0)).convert("RGBA") if h == 1 else Image.fromarray(
+        np.broadcast_to(row, (h, w, 3)).copy()).convert("RGBA")
+
+_KAI_RIEL_BADGE = (
+    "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"
+)
+
 def render_card(qr_text, merchant, amount, currency="USD", note=None):
-    currency = currency.upper()
+    from PIL import ImageFilter
+    currency = str(currency or "USD").upper()
+    merchant = str(merchant or "")
     amount_txt = "{:,.0f}".format(amount) if currency == "KHR" else "%.2f" % amount
-    note = note or "Scan with any mobile banking app supporting KHQR"
+    cyan, magenta, black = (0, 242, 234), (255, 0, 80), (5, 5, 8)
+    khqr_red = (225, 35, 46)
 
-    # ---- shapes and text at 2x, then shrink for smooth edges
-    big = Image.new("RGB", (W * SS, H * SS), BG)
+    # A portrait PNG sized for Telegram photos.
+    w, h = 800, 1210
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    bg = np.zeros((h, w, 3), dtype=np.float32)
+    bg[:] = black
+    left = np.exp(-(((xx + 60) / 420) ** 2 + ((yy - 150) / 430) ** 2))
+    right = np.exp(-(((xx - w - 40) / 420) ** 2 + ((yy - h + 140) / 480) ** 2))
+    upper = np.exp(-(((xx - w) / 370) ** 2 + ((yy + 30) / 300) ** 2))
+    bg += left[:, :, None] * np.array([0, 48, 48])
+    bg += (right + .65 * upper)[:, :, None] * np.array([65, 0, 23])
+    big = Image.fromarray(np.clip(bg, 0, 255).astype(np.uint8)).convert("RGBA")
+    big = big.resize((w * SS, h * SS), Image.BILINEAR)
+
+    def sc(v):
+        return tuple(int(round(n * SS)) for n in v)
+
+    def box(x0, y0, x1, y1):
+        return sc((x0, y0, x1, y1))
+
+    def font(size, bold=False):
+        return _font(BOLD_FONTS if bold else REGULAR_FONTS, int(size * SS))
+
+    def text(x, y, value, size, fill=WHITE, bold=False, anchor="lm", max_w=None):
+        value = str(value)
+        f = font(size, bold)
+        if any("\u1780" <= c <= "\u17ff" for c in value):
+            kh = [p for p in KHMER_FONTS if p and os.path.isfile(p)]
+            if kh:
+                f = _font(kh, int(size * SS))
+        dd = ImageDraw.Draw(big)
+        while max_w and size > 14 and dd.textlength(value, font=f) > max_w * SS:
+            size -= 1
+            base_fonts = KHMER_FONTS if f.path in KHMER_FONTS and hasattr(f, "path") else (BOLD_FONTS if bold else REGULAR_FONTS)
+            f = _font(base_fonts, int(size * SS))
+        if max_w and dd.textlength(value, font=f) > max_w * SS:
+            while len(value) > 1 and dd.textlength(value + "…", font=f) > max_w * SS:
+                value = value[:-1]
+            value += "…"
+        dd.text((x * SS, y * SS), value, font=f, fill=fill, anchor=anchor)
+
+    gradient = _kai_gradient(big.size)
+
+    def gradient_shape(draw_mask, area):
+        mask = Image.new("L", big.size, 0)
+        draw_mask(ImageDraw.Draw(mask))
+        big.paste(gradient, (0, 0), mask)
+
     d = ImageDraw.Draw(big)
-    x0, y0, x1, y1 = CARD
-    card_mask = Image.new("L", big.size, 0)
-    ImageDraw.Draw(card_mask).rounded_rectangle(
-        (x0 * SS, y0 * SS, x1 * SS, y1 * SS), radius=RADIUS * SS, fill=255)
-    big.paste(WHITE, mask=card_mask)
 
-    head_mask = Image.new("L", big.size, 0)
-    ImageDraw.Draw(head_mask).polygon([
-        (x0 * SS, y0 * SS), (x1 * SS, y0 * SS), (x1 * SS, (HEADER_BOTTOM - NOTCH) * SS),
-        ((x1 - NOTCH) * SS, HEADER_BOTTOM * SS), (x0 * SS, HEADER_BOTTOM * SS)], fill=255)
-    big.paste(RED, mask=ImageChops.multiply(head_mask, card_mask))
+    # Brand header: neon ring, white K, cyan play symbol, and magenta heart.
+    lx, ly = 52, 30
+    gradient_shape(lambda m: m.ellipse(box(lx, ly, lx + 82, ly + 82), fill=255), None)
+    d.ellipse(box(lx + 7, ly + 7, lx + 75, ly + 75), fill=black)
+    # Draw a compact emblem echoing the KaiJakLike logo.
+    def stroke(points, width):
+        pts=[(int(round((lx+x)*SS)),int(round((ly+y)*SS))) for x,y in points]
+        d.line(pts,fill=WHITE,width=int(width*SS),joint="curve")
+        rad=width/2
+        for x,y in points:
+            d.ellipse(box(lx+x-rad,ly+y-rad,lx+x+rad,ly+y+rad),fill=WHITE)
+    stroke([(26,25),(26,58)],10)
+    stroke([(28,42),(44,27)],9)
+    stroke([(30,42),(46,58)],9)
+    d.polygon(sc((lx+52,ly+39,lx+64,ly+46,lx+52,ly+53)),fill=cyan)
+    hx,hy=lx+54,ly+24
+    d.ellipse(box(hx-9,hy-7,hx,hy+3),fill=magenta)
+    d.ellipse(box(hx,hy-7,hx+9,hy+3),fill=magenta)
+    d.polygon(sc((hx-9,hy,hx+9,hy,hx,hy+10)),fill=magenta)
 
-    d.text(((x0 + x1) * SS // 2, 165 * SS), "KHQR", font=_font(BOLD_FONTS, 46 * SS),
-           fill=WHITE, anchor="mm")
+    text(151, 58, "Kai", 39, WHITE, True)
+    kai_w = d.textlength("Kai", font=font(39, True)) / SS
+    text(151 + kai_w, 58, "Jak", 39, cyan, True)
+    jak_w = d.textlength("Jak", font=font(39, True)) / SS
+    text(151 + kai_w + jak_w, 58, "Like", 39, magenta, True)
+    text(153, 96, "MOBILE BANKING PAYMENT", 15, (205, 205, 214), True)
 
-    name, f_name = _fit_text(d, merchant, 530, 26)
-    d.text((110 * SS, 280 * SS), name, font=f_name, fill=NAVY, anchor="ls")
+    x0, y0, x1, y1 = 48, 140, 752, 1058
+    glow = Image.new("L", big.size, 0)
+    ImageDraw.Draw(glow).rounded_rectangle(box(x0 - 4, y0 - 4, x1 + 4, y1 + 4), radius=34 * SS, fill=125)
+    glow = glow.filter(ImageFilter.GaussianBlur(18 * SS))
+    big.paste(gradient, (0, 0), glow)
 
-    f_amt = _font(BOLD_FONTS, 52 * SS)
-    d.text((110 * SS, 345 * SS), amount_txt, font=f_amt, fill=(17, 24, 39), anchor="ls")
-    amt_w = d.textlength(amount_txt, font=f_amt) / SS
-    d.text(((110 + amt_w + 16) * SS, 345 * SS), currency, font=_font(BOLD_FONTS, 26 * SS),
-           fill=GREY, anchor="ls")
+    gradient_shape(lambda m: m.rounded_rectangle(box(x0 - 3, y0 - 3, x1 + 3, y1 + 3),
+                                                 radius=32 * SS, fill=255), None)
 
-    for x in range(90, 652, 18):
-        d.line((x * SS, 385 * SS, min(x + 10, 652) * SS, 385 * SS), fill=DASH, width=3 * SS)
+    # Standard KHQR card: white body, red header and downward notch on the right.
+    cw, ch = (x1 - x0) * SS, (y1 - y0) * SS
+    card = Image.new("RGBA", (cw, ch), WHITE + (255,))
+    cd = ImageDraw.Draw(card)
+    head = 116
+    cd.polygon(sc((0, 0, x1 - x0, 0, x1 - x0, head + 42,
+                   x1 - x0 - 56, head, 0, head)), fill=khqr_red)
+    word = Image.open(io.BytesIO(base64.b64decode(_KAI_KHQR_WORDMARK))).convert("RGBA")
+    word_w = 202
+    word_h = round(word.height * word_w / word.width)
+    word = word.resize((word_w * SS, word_h * SS), Image.LANCZOS)
+    card.alpha_composite(word, ((cw - word.width) // 2, (head * SS - word.height) // 2))
+    card_mask = Image.new("L", (cw, ch), 0)
+    ImageDraw.Draw(card_mask).rounded_rectangle((0, 0, cw - 1, ch - 1), radius=29 * SS, fill=255)
+    big.paste(card, (x0 * SS, y0 * SS), card_mask)
 
-    f_note = _font(REGULAR_FONTS, 22 * SS)
-    for i, line in enumerate(_wrap(d, note, 560, f_note)):
-        d.text((375 * SS, (999 + 32 * i) * SS), line, font=f_note, fill=GREY, anchor="mm")
+    text(110, 294, merchant, 28, (35, 35, 40), False, max_w=580)
 
-    img = big.resize((W, H), Image.LANCZOS)
+    # Fit long amounts together with the currency label.
+    amount_size = 58
+    cur_font = font(24, True)
+    cur_w = d.textlength(currency, font=cur_font) / SS
+    while amount_size > 20 and d.textlength(amount_txt, font=font(amount_size, True)) / SS > 580 - cur_w - 16:
+        amount_size -= 2
+    text(110, 377, amount_txt, amount_size, (10, 10, 12), True, anchor="ls")
+    aw = d.textlength(amount_txt, font=font(amount_size, True)) / SS
+    text(110 + aw + 15, 374, currency, 24, (85, 85, 94), True, anchor="ls")
 
-    # ---- QR fills the whole 458px box, like the reference (nearest-neighbour keeps edges sharp)
+    for x in range(x0, x1, 18):
+        d.line(sc((x, 409, min(x + 10, x1), 409)), fill=(190, 190, 196), width=2 * SS)
+
+    # Pure black-and-white QR, with a white quiet zone, drawn at the final resolution
+    # below so resizing never blurs the payment code.
+    qsize = 516
+    qx, qy = (w - qsize) // 2, 449
+
+    text(400, 1020, "Scan to Pay", 27, (10, 10, 12), True, anchor="mm")
+
+    footer = note or "Scan with any mobile banking app supporting KHQR"
+    reference = None
+    validity = None
+    footer, sep, tail = footer.partition(" · Ref ")
+    if sep:
+        reference, _, v = tail.partition(" · Valid ")
+        validity = v or None
+    elif " · Valid " in footer:
+        footer, _, validity = footer.partition(" · Valid ")
+
+    footer_lines = _wrap(d, footer, 700, font(20))
+    if len(footer_lines) > 2:
+        footer_lines = footer_lines[:2]
+    start_y = 1098 if len(footer_lines) == 1 else 1087
+    for i, line in enumerate(footer_lines):
+        text(400, start_y + i * 25, line, 20, WHITE, anchor="mm", max_w=720)
+
+    chips = []
+    if reference:
+        chips.append(("REF  " + reference, cyan))
+    if validity:
+        chips.append(("VALID FOR  " + validity, magenta))
+    if chips:
+        d.line(sc((190, 1137, 610, 1137)), fill=(45, 45, 53), width=SS)
+        if len(chips) == 1:
+            text(400, 1169, chips[0][0], 19, chips[0][1], True, anchor="mm", max_w=680)
+        else:
+            text(210, 1169, chips[0][0], 19, cyan, True, anchor="mm", max_w=320)
+            text(590, 1169, chips[1][0], 19, WHITE, True, anchor="mm", max_w=320)
+            d.ellipse(box(397, 1165, 405, 1173), fill=magenta)
+
+    img = big.convert("RGB").resize((w, h), Image.LANCZOS)
     m = qr_matrix(qr_text)
     n = len(m)
-    box = QR_BOX[2] - QR_BOX[0]
-    q = Image.new("L", (n, n), 255)
-    q.putdata([0 if dark else 255 for row in m for dark in row])
-    img.paste(q.resize((box, box), Image.NEAREST).convert("RGB"), (QR_BOX[0], QR_BOX[1]))
+    quiet = 4
+    total = n + quiet * 2
+    q = Image.new("L", (total, total), 255)
+    q.paste(Image.fromarray(np.array([[0 if dark else 255 for dark in row] for row in m], dtype=np.uint8)),
+            (quiet, quiet))
+    img.paste(q.resize((qsize, qsize), Image.NEAREST).convert("RGB"), (qx, qy))
 
+    # Keep the center badge below 17% of the QR width.
+    badge_size = 76
+    badge = _icon(currency).resize((badge_size, badge_size), Image.LANCZOS)
+    if currency == "KHR" and _KAI_RIEL_BADGE:
+        badge = Image.open(io.BytesIO(base64.b64decode(_KAI_RIEL_BADGE))).convert("RGBA").resize(
+            (badge_size, badge_size), Image.LANCZOS)
     img = img.convert("RGBA")
-    cx, cy = (QR_BOX[0] + QR_BOX[2]) // 2, (QR_BOX[1] + QR_BOX[3]) // 2
-    img.alpha_composite(_icon(currency), (cx - ICON_R, cy - ICON_R))
+    img.alpha_composite(badge, (qx + (qsize - badge_size) // 2, qy + (qsize - badge_size) // 2))
     return img.convert("RGB")
 
 
@@ -5161,6 +5445,55 @@ def _qr_merchant_name(fallback=None):
         return _bot_tg_name_cache[:40]
     return "Kai Shop"
 
+def _kai_khqr_amount(payload):
+    """Read currency and amount from an EMV KHQR payload for display only."""
+    try:
+        data = str(payload or "").encode("utf-8")
+        if not data.startswith(b"000201"):
+            return None
+        pos, fields = 0, {}
+        while pos < len(data):
+            tag = data[pos:pos + 2].decode("ascii")
+            length = data[pos + 2:pos + 4]
+            if len(length) != 2 or not length.isdigit():
+                return None
+            end = pos + 4 + int(length)
+            if end > len(data):
+                return None
+            fields[tag] = data[pos + 4:end].decode("utf-8")
+            pos = end
+        cur = {"116": "KHR", "840": "USD"}.get(fields.get("53"))
+        value = float(fields["54"])
+        if cur and 0 <= value < float("inf"):
+            return cur, value
+    except Exception:
+        pass
+    return None
+
+def _kai_branded_qr(payload, amount=None, ref=None):
+    """Return the branded card when the provider supplied a KHQR payload.
+    Image-only payments retain their original provider image."""
+    try:
+        if not isinstance(payload, str) or not payload.strip().startswith("000201"):
+            return None
+        # Render directly so a failure leaves the provider's existing image available.
+        merchant = _qr_merchant_name()
+        amt = float(amount) if amount is not None else 0.0
+        note = "Scan with any mobile banking app supporting KHQR"
+        if ref:
+            note += f" · Ref {str(ref)[-12:]}"
+        currency = "USD"
+        encoded = _kai_khqr_amount(payload)
+        if encoded and encoded[0] == "KHR":
+            currency, amt = encoded
+        img = render_card(payload.strip(), str(merchant), amt, currency, note=note)
+        buf = io.BytesIO(png_bytes(img))
+        buf.name = "khqr_card.png"
+        return buf
+    except Exception as e:
+        logger.warning("[branded_qr] %s", e)
+        return None
+
 def _build_qr_image(qr_string, amount=None, ref=None, label=None, subtitle=None,
                     expires_min=None, width=720):
     """Render ABA-style KHQR card via shopbot khqr_card.render_card."""
@@ -5178,10 +5511,17 @@ def _build_qr_image(qr_string, amount=None, ref=None, label=None, subtitle=None,
             amt = float(amount) if amount is not None else 0.0
         except Exception:
             amt = 0.0
-        note = "Scan with ABA Mobile, or other Mobile Banking App supporting KHQR"
+        note = "Scan with any mobile banking app supporting KHQR"
         if ref:
             note = note + f" · Ref {str(ref)[-12:]}"
-        img = render_card(str(qr_string), str(merchant), amt, "USD", note=note)
+        if expires_min:
+            note += " · Valid " + str(expires_min) + " min"
+        # Use the currency and amount encoded in the provider's KHQR when it charges KHR.
+        currency = "USD"
+        encoded = _kai_khqr_amount(qr_string)
+        if encoded and encoded[0] == "KHR":
+            currency, amt = encoded
+        img = render_card(str(qr_string), str(merchant), amt, currency, note=note)
         buf = io.BytesIO()
         img.save(buf, format="PNG", optimize=True)
         buf.seek(0)
@@ -5680,11 +6020,9 @@ def _send_deposit_qr_jla(uid, amount, promo_code_name=None, bonus=0.0, promo_bon
     if qr_str and not str(qr_str).startswith("http"):
         try:
             import qrcode
-            img = qrcode.make(str(qr_str))
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
-            buf.seek(0)
-            buf.name = "jla_qr.png"
+            buf = _build_qr_image(str(qr_str), amount=amount, ref=tran_id, label=None)
+            if buf is None:
+                raise RuntimeError("Could not render QR")
             bot.send_photo(uid, buf, caption=cap, parse_mode="HTML", reply_markup=kb)
             photo_sent = True
         except Exception as e:
@@ -6191,7 +6529,12 @@ def _aba_ensure_qr_image(data, amount):
     note = "none"
     blob = None
     try:
-        raw = _qr_first(data, ("card_image", "qr_image", "image", "qr_png", "qr_base64"))
+        branded_qs = _qr_first(data, ("qr_string", "qrString", "qr_code", "qrCode", "khqr", "qr"))
+        branded_ref = str(data.get("payment_id") or data.get("ref") or "")[-12:] or None
+        branded = _kai_branded_qr(branded_qs, amount=amount, ref=branded_ref)
+        if branded is not None:
+            blob, note = branded.getvalue(), "generated-from-khqr-string"
+        raw = None if blob is not None else _qr_first(data, ("card_image", "qr_image", "image", "qr_png", "qr_base64"))
         if raw:
             if raw.lower().startswith(("http://", "https://")):
                 try:
@@ -6429,11 +6772,9 @@ def _send_deposit_qr_aba(uid, amount, promo_code_name=None, bonus=0.0, promo_bon
         qr_str = data.get("qr_string") or data.get("qrString") or data.get("qr_code") or data.get("qr") or ""
         if qr_str and not str(qr_str).startswith("http"):
             try:
-                import qrcode
-                img = qrcode.make(str(qr_str))
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                buf.seek(0)
+                buf = _build_qr_image(str(qr_str), amount=amount, ref=ref_short, label=None)
+                if buf is None:
+                    raise RuntimeError("Could not render QR")
                 bot.send_photo(uid, buf, caption=cap, parse_mode="HTML", reply_markup=kb_pay)
                 sent_ok = True
             except Exception as e:
@@ -6647,8 +6988,17 @@ def _send_deposit_qr_rielpay(uid, amount, promo_code_name=None, bonus=0.0, promo
         except Exception: pass
 
     photo_sent = False
+    branded = _kai_branded_qr(qr_string, amount=amount, ref=ref_short)
+    if branded is not None:
+        try:
+            bot.send_photo(uid, branded, caption=caption, parse_mode="HTML", reply_markup=kb_pay)
+            photo_sent = True
+        except Exception as e:
+            logger.warning(f"[rielpay] branded photo: {e}")
     try:
-        if isinstance(qr_image, str) and qr_image.startswith("data:image"):
+        if photo_sent:
+            pass
+        elif isinstance(qr_image, str) and qr_image.startswith("data:image"):
             raw = base64.b64decode(qr_image.split(",", 1)[-1])
             bot.send_photo(uid, raw, caption=caption, parse_mode="HTML", reply_markup=kb_pay)
             photo_sent = True
@@ -7081,7 +7431,16 @@ def _send_deposit_qr_khpay(uid, amount, promo_code_name=None, bonus=0.0, promo_b
     sent_msg = None
     photo_sent = False
     try:
-        if isinstance(qr_image, str) and qr_image.startswith("data:image"):
+        branded = _kai_branded_qr(qr_string, amount=amount, ref=reference)
+        if branded is not None:
+            try:
+                sent_msg = bot.send_photo(uid, branded, caption=caption, parse_mode="HTML", reply_markup=kb_pay)
+                photo_sent = True
+            except Exception as e:
+                logger.warning(f"[khpay] branded photo: {e}")
+        if photo_sent:
+            pass
+        elif isinstance(qr_image, str) and qr_image.startswith("data:image"):
             raw = base64.b64decode(qr_image.split(",", 1)[-1])
             sent_msg = bot.send_photo(uid, raw, caption=caption, parse_mode="HTML", reply_markup=kb_pay)
             photo_sent = True
@@ -7099,8 +7458,9 @@ def _send_deposit_qr_khpay(uid, amount, promo_code_name=None, bonus=0.0, promo_b
         logger.warning(f"[khpay] photo: {e}")
     if not photo_sent and qr_string:
         try:
-            img = qrcode.make(qr_string)
-            buf = io.BytesIO(); img.save(buf, format="PNG"); buf.seek(0)
+            buf = _build_qr_image(qr_string, amount=amount, ref=reference, label=None)
+            if buf is None:
+                raise RuntimeError("Could not render QR")
             sent_msg = bot.send_photo(uid, buf, caption=caption, parse_mode="HTML", reply_markup=kb_pay)
             photo_sent = True
         except Exception as e:
@@ -7181,8 +7541,17 @@ def _send_deposit_qr_payway(uid, amount, promo_code_name=None, bonus=0.0, promo_
         logger.debug(f"[payway] deeplink: {e}")
     sent = False
     try:
+        branded = _kai_branded_qr(data.get("qr_string"), amount=amount, ref=reference)
+        if branded is not None:
+            try:
+                bot.send_photo(uid, branded, caption=caption, parse_mode="HTML", reply_markup=kb_pay)
+                sent = True
+            except Exception as e:
+                logger.warning(f"[payway] branded photo: {e}")
         img = data["qr_image"]
-        if isinstance(img, str) and img.startswith("data:image"):
+        if sent:
+            pass
+        elif isinstance(img, str) and img.startswith("data:image"):
             bot.send_photo(uid, base64.b64decode(img.split(",", 1)[-1]), caption=caption,
                            parse_mode="HTML", reply_markup=kb_pay)
             sent = True
@@ -7190,7 +7559,9 @@ def _send_deposit_qr_payway(uid, amount, promo_code_name=None, bonus=0.0, promo_
         logger.warning(f"[payway] photo: {e}")
     if not sent and data["qr_string"]:
         try:
-            buf = io.BytesIO(); qrcode.make(data["qr_string"]).save(buf, format="PNG"); buf.seek(0)
+            buf = _build_qr_image(data["qr_string"], amount=amount, ref=reference, label=None)
+            if buf is None:
+                raise RuntimeError("Could not render QR")
             bot.send_photo(uid, buf, caption=caption, parse_mode="HTML", reply_markup=kb_pay)
             sent = True
         except Exception as e:
