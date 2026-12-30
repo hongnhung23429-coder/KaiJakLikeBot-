@@ -7773,452 +7773,11 @@ def _effective_jla_webhook():
         return render_url + "/webhook/jla"
     return ""
 
-# ═══════════════════════════════════════════════════════════
-#  PAYWAY LINK FALLBACK — when a payment provider fails, send a QR of the
-#  open-amount ABA PayWay link; the user pays the exact amount and sends a
-#  receipt, which goes through the manual-deposit review (admin approve/reject).
-# ═══════════════════════════════════════════════════════════
-FALLBACK_PAYWAY_DEFAULT_LINK = "https://link.payway.com.kh/ABAPAYr8615414F"
-FALLBACK_PAYWAY_CFG_FILE = _dpath("fallback_payway.json")
-fallback_payway_cfg = _load(FALLBACK_PAYWAY_CFG_FILE, {})  # optional admin overrides: link, merchant, disabled
-_fallback_card_cache = {}
-
-
-def _fallback_payway_link():
-    """Admin override (fallback_payway.json) wins over env FALLBACK_PAYWAY_LINK; empty disables."""
-    cfg = fallback_payway_cfg if isinstance(fallback_payway_cfg, dict) else {}
-    if cfg.get("disabled"):
-        return ""
-    if "link" in cfg and cfg.get("link") is not None:
-        return str(cfg.get("link") or "").strip()
-    return str(os.getenv("FALLBACK_PAYWAY_LINK", FALLBACK_PAYWAY_DEFAULT_LINK) or "").strip()
-
-
-def _fallback_payway_merchant():
-    cfg = fallback_payway_cfg if isinstance(fallback_payway_cfg, dict) else {}
-    return (str(cfg.get("merchant") or "").strip()
-            or str(os.getenv("FALLBACK_PAYWAY_MERCHANT", "") or "").strip()
-            or "VAN PHANNA")
-
-
-FALLBACK_RENDER_TIMEOUT_SEC = 8.0
-
-
-def _fallback_payway_disabled_reason():
-    """Why the PayWay link fallback is off, or '' when it is enabled."""
-    cfg = fallback_payway_cfg if isinstance(fallback_payway_cfg, dict) else {}
-    if cfg.get("disabled"):
-        return "admin-disabled"
-    if "link" in cfg and cfg.get("link") is not None and not str(cfg.get("link") or "").strip():
-        return "admin-disabled (empty link)"
-    if "FALLBACK_PAYWAY_LINK" in os.environ and not str(os.environ.get("FALLBACK_PAYWAY_LINK") or "").strip():
-        return "env empty"
-    if not _fallback_payway_link():
-        return "disabled"
-    return ""
-
-
-def _fallback_notify_admin_error(ref, title, exc=None, detail=""):
-    bits = []
-    if exc is not None:
-        bits.append("%s: %s" % (type(exc).__name__, exc))
-    if detail:
-        bits.append(str(detail))
-    text = (
-        "🚨 <b>PayWay link fallback</b>\n"
-        + _tg_escape(title, 200) + "\n"
-        + "📌 Ref: <code>" + _tg_escape(str(ref or "-"), 40) + "</code>\n"
-        + "<code>" + _tg_escape(" | ".join(bits) or "unknown", 500) + "</code>"
-    )
-    try:
-        pnotify(text)
-    except Exception:
-        logger.exception("[fallback_payway] admin error notify failed ref=%s", ref)
-
-
-
-def _payway_link_id(link):
-    link = str(link or "").strip().rstrip("/")
-    if "/" not in link:
-        return ""
-    return link.rsplit("/", 1)[-1]
-
-
-def _khqr_crc16(data):
-    crc = 0xFFFF
-    for ch in data.encode("utf-8"):
-        crc ^= ch << 8
-        for _ in range(8):
-            if crc & 0x8000:
-                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
-            else:
-                crc = (crc << 1) & 0xFFFF
-    return "%04X" % crc
-
-
-def _khqr_tags(payload):
-    tags = {}
-    i = 0
-    s = str(payload or "")
-    while i + 4 <= len(s):
-        tag = s[i:i+2]
-        try:
-            ln = int(s[i+2:i+4])
-        except ValueError:
-            break
-        val = s[i+4:i+4+ln]
-        if len(val) != ln:
-            break
-        tags[tag] = val
-        i += 4 + ln
-    return tags
-
-
-def _validate_dynamic_khqr(qr, amount, merchant=None):
-    qr = str(qr or "").strip()
-    if not qr.startswith("000201") or len(qr) < 8:
-        raise ValueError("not a KHQR payload")
-    if qr.startswith("http://") or qr.startswith("https://"):
-        raise ValueError("QR is a URL, not KHQR")
-    if _khqr_crc16(qr[:-4]) != qr[-4:].upper():
-        raise ValueError("KHQR CRC mismatch")
-    tags = _khqr_tags(qr)
-    if tags.get("53") != "840":
-        raise ValueError("KHQR currency is not USD")
-    got = tags.get("54")
-    if got is None or abs(float(got) - float(amount)) > 0.001:
-        raise ValueError("KHQR amount mismatch")
-    if merchant and tags.get("59") and merchant.strip().upper() not in tags.get("59", "").upper() and tags.get("59", "").upper() not in merchant.strip().upper():
-        raise ValueError("KHQR merchant mismatch")
-    return tags
-
-
-def _fetch_payway_link_khqr(amount, link=None):
-    """Ask the open-amount PayWay link for a dynamic KHQR of this amount.
-    Same request a payer makes by entering the amount and pressing Continue.
-    """
-    import hashlib as _hl
-    import re as _re
-    link = (link or _fallback_payway_link() or "").strip()
-    if not link:
-        raise RuntimeError("PayWay link is not configured")
-    amount_txt = "%.2f" % float(amount)
-    req = http_req.get(link, headers={"User-Agent": "Mozilla/5.0", "Accept": "text/html"}, timeout=8)
-    req.raise_for_status()
-    html = req.text
-    if "captcha" in html.lower() or "recaptcha" in html.lower():
-        raise RuntimeError("PayWay page requires a captcha")
-    m = _re.search(r'q\.aba_data="(.*?)";q\.step', html)
-    if not m:
-        raise RuntimeError("PayWay page did not include aba_data")
-    aba = m.group(1).encode("utf-8").decode("unicode_escape")
-    rt_m = _re.search(r'request_time:"(\d+)"', html)
-    if not rt_m:
-        raise RuntimeError("PayWay page did not include request_time")
-    rt = rt_m.group(1)
-    fields = json.dumps({"amount": amount_txt}, separators=(",", ":"))
-    digest = _hl.sha512((rt + aba + fields).encode("utf-8")).hexdigest()
-    body = {"additional_fields": fields, "request_time": rt, "aba_data": aba, "hash": digest}
-    resp = http_req.post(
-        "https://link.payway.com.kh/api/pw-app/v1/payment/gateway/list-payment-options",
-        json=body,
-        headers={
-            "User-Agent": "Mozilla/5.0",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "language": "en",
-            "Origin": "https://link.payway.com.kh",
-            "Referer": link,
-        },
-        timeout=8,
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    status = data.get("status") or {}
-    if str(status.get("code") or "") not in ("00", "0"):
-        raise RuntimeError("PayWay rejected amount: %s" % (status.get("message") or status.get("code")))
-    qr = str(data.get("qr_string") or "").strip()
-    merchant = _fallback_payway_merchant()
-    _validate_dynamic_khqr(qr, amount, merchant)
-    return {
-        "qr_string": qr,
-        "tran_id": str(status.get("tran_id") or ""),
-        "client_id": str(data.get("client_id") or ""),
-        "expire_in_sec": data.get("expire_in_sec"),
-        "step": data.get("step"),
-    }
-
-def render_fallback_payway_card(amount, link=None, merchant=None, qr_string=None):
-    """Style-3 poster. qr_string is a dynamic KHQR; the URL itself is never encoded."""
-    if not qr_string:
-        raise ValueError("dynamic KHQR string is required")
-    merchant = merchant or _fallback_payway_merchant()
-    img = _kai_style_poster(qr_string, merchant, float(amount), "USD", badge=True)
-    return png_bytes(img)
-
-
-def _fallback_ref():
-    return "FB" + str(int(time.time()))[-8:] + str(len(manual_deps) % 100).zfill(2)
-
-
-def _fallback_caption(amount, ref, link=None):
-    a = "%.2f" % float(amount)
-    return (
-        "💳 <b>ABA PayWay — បញ្ចូលលុយ</b>\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "💰 ចំនួន: <b>$" + a + "</b>\n"
-        "🔖 Ref: <code>" + str(ref) + "</code>\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "✅ ស្កេន QR ឬចុច «ចូល ABA Mobile» ហើយបញ្ចូលចំនួន <b>$" + a + "</b>\n"
-        "📸 បន្ទាប់ពីបង់រួច សូមផ្ញើ Screenshot វិក្កយបត្រមក Bot នេះ"
-    )
-
-
-def _fallback_plain_qr_png(link):
-    """Fast plain QR of the PayWay link, white background."""
-    import qrcode
-    qr = qrcode.QRCode(border=4, box_size=12)
-    qr.add_data(link)
-    qr.make(fit=True)
-    img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
-    buf = io.BytesIO()
-    img.save(buf, "PNG", compress_level=3)
-    return buf.getvalue()
-
-
-def _fallback_keyboard(link):
-    kb = InlineKeyboardMarkup()
-    try:
-        kb.add(InlineKeyboardButton("🏦 ចូល ABA Mobile", url=link, color="active"))
-    except TypeError:
-        kb.add(InlineKeyboardButton("🏦 ចូល ABA Mobile", url=link))
-    return kb
-
-
-def _fallback_send_photo(uid, png, amount, ref, link, name, button_url=None):
-    buf = io.BytesIO(png)
-    buf.name = name
-    bot.send_photo(uid, buf, caption=_fallback_caption(amount, ref, link),
-                   parse_mode="HTML", reply_markup=_fallback_keyboard(button_url or link))
-
-
-def _fallback_chat_action(uid):
-    try:
-        bot.send_chat_action(uid, "upload_photo")
-    except Exception:
-        logger.exception("[fallback_payway] send_chat_action failed uid=%s", uid)
-
-
-def _render_fallback_with_timeout(amount, link, timeout=None):
-    """Fetch a dynamic KHQR and render the styled card. Returns (png, error, timed_out, info)."""
-    timeout = FALLBACK_RENDER_TIMEOUT_SEC if timeout is None else timeout
-    box = {}
-
-    def work():
-        try:
-            info = _fetch_payway_link_khqr(amount, link)
-            box["info"] = info
-            box["png"] = render_fallback_payway_card(amount, link, qr_string=info["qr_string"])
-        except Exception as e:
-            box["exc"] = e
-
-    th = threading.Thread(target=work, daemon=True, name="fallback-render")
-    th.start()
-    th.join(timeout)
-    if th.is_alive():
-        return None, None, True, None
-    if "exc" in box:
-        return None, box["exc"], False, None
-    return box.get("png"), None, False, box.get("info")
-
-
-def _send_payway_link_fallback(uid, amount, ref):
-    link = _fallback_payway_link()
-    if not link:
-        return False
-    _fallback_chat_action(uid)
-    png, exc, timed_out, info = _render_fallback_with_timeout(amount, link)
-    if png and not timed_out and exc is None and info and info.get("qr_string"):
-        button = _aba_mobile_https_link(info["qr_string"]) or link
-        try:
-            _fallback_send_photo(uid, png, amount, ref, link, "payway_fallback.png", button_url=button)
-            return info
-        except Exception as e:
-            logger.exception("[fallback_payway] styled send failed ref=%s", ref)
-            _fallback_notify_admin_error(ref, "Styled KHQR send failed", e)
-            return False
-    if timed_out:
-        logger.error("[fallback_payway] KHQR request or render exceeded %.1fs ref=%s", FALLBACK_RENDER_TIMEOUT_SEC, ref)
-        _fallback_notify_admin_error(
-            ref, "Dynamic KHQR timed out",
-            detail="timeout %.1fs" % FALLBACK_RENDER_TIMEOUT_SEC)
-    else:
-        try:
-            raise exc
-        except Exception:
-            logger.exception("[fallback_payway] dynamic KHQR failed ref=%s", ref)
-        _fallback_notify_admin_error(ref, "Dynamic KHQR request failed", exc)
-    return False
-
-
-def warm_fallback_card_cache():
-    """Build the static fallback poster base in the background."""
-    try:
-        link = _fallback_payway_link()
-        if not link:
-            logger.info("[fallback_payway] cache warm skipped: %s", _fallback_payway_disabled_reason())
-            return False
-        merchant = _fallback_payway_merchant()
-        with _kai_render_lock:
-            try:
-                _kai_get_poster_base(merchant, link)
-                # Normal style-3 cards share a base keyed by merchant only.
-                _kai_get_poster_base(merchant, "")
-            finally:
-                _kai_release_render_memory()
-        logger.info("[fallback_payway] cache warm done merchant=%s", merchant)
-        return True
-    except Exception:
-        logger.exception("[fallback_payway] cache warm failed")
-        return False
-
-
-def start_fallback_cache_warm():
-    """Do not warm in a background thread: overlapping builds exceeded Render memory."""
-    return None
-
-
-def _send_manual_qr_fallback(uid, amount, ref):
-    """Existing admin-uploaded manual QR, used only if the PayWay link fallback is off or fails."""
-    if not (manual_qr_cfg.get("enabled") and (manual_qr_cfg.get("photo_id") or manual_qr_cfg.get("photo_path"))):
-        return False
-    info = manual_qr_cfg.get("info") or ""
-    caption = (
-        "💳 <b>ABA PayWay — បញ្ចូលលុយ</b>\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "💰 ចំនួន: <b>$%.2f</b>\n" % float(amount)
-        + "📌 Ref: <code>" + str(ref) + "</code>\n"
-        + (info + "\n" if info else "")
-        + "━━━━━━━━━━━━━━━━━━\n"
-        "1️⃣ ស្កេន QR ខាងលើ\n"
-        "2️⃣ ផ្ទេរប្រាក់ <b>$%.2f</b>\n" % float(amount)
-        + "3️⃣ ផ្ញើ <b>Screenshot ភស្តុតាង</b> មកទីនេះ"
-    )
-    try:
-        _pp = manual_qr_cfg.get("photo_path") or ""
-        _full = _dpath(_pp) if _pp else ""
-        if _full and os.path.exists(_full):
-            with open(_full, "rb") as _fh:
-                bot.send_photo(uid, _fh, caption=caption, parse_mode="HTML", reply_markup=cancel_kb())
-        else:
-            bot.send_photo(uid, manual_qr_cfg["photo_id"], caption=caption,
-                           parse_mode="HTML", reply_markup=cancel_kb())
-    except Exception as e:
-        logger.exception("[fallback_manual] send failed ref=%s", ref)
-        _fallback_notify_admin_error(ref, "Manual QR fallback send failed", e)
-        return False
-    return True
-
-
-def _kai_payment_fallback(uid, amount, provider="payment", error=""):
-    """Called when the normal payment flow failed for an order.
-    Order: PayWay link fallback (if configured) -> admin manual QR (if enabled) -> original error.
-    Returns True when the user was given a fallback."""
-    try:
-        amount = float(amount)
-    except Exception:
-        return False
-    uid_str = str(uid)
-    ref = _fallback_ref()
-    kind = None
-    link_off = not _fallback_payway_link()
-    payway_info = _send_payway_link_fallback(uid, amount, ref)
-    if payway_info:
-        kind = "payway_link"
-    elif _send_manual_qr_fallback(uid, amount, ref):
-        kind = "manual_qr"
-    if not kind:
-        logger.error("[fallback_payway] no fallback delivered uid=%s ref=%s", uid, ref)
-        if link_off:
-            reason = _fallback_payway_disabled_reason() or "disabled"
-            logger.error("[fallback_payway] skipped ref=%s reason=%s", ref, reason)
-            _fallback_notify_admin_error(ref, "PayWay link fallback skipped", detail=reason)
-        return False
-    waiting[uid] = {"step": "await_manual_dep_proof", "amount": amount,
-                    "fallback_ref": ref, "fallback_kind": kind, "provider": str(provider)}
-    manual_deps[ref] = {
-        "uid": uid_str, "amount": amount, "status": "awaiting_receipt",
-        "fallback": kind, "provider": str(provider), "error": str(error)[:300],
-        "payway_tran_id": (payway_info or {}).get("tran_id", "") if isinstance(payway_info, dict) else "",
-        "payway_client_id": (payway_info or {}).get("client_id", "") if isinstance(payway_info, dict) else "",
-        "ts": int(time.time()),
-    }
-    try:
-        _save(MANUAL_DEP_FILE, manual_deps)
-    except Exception:
-        logger.exception("[fallback_payway] could not save manual deposit ref=%s", ref)
-    try:
-        label = "ABA PayWay link" if kind == "payway_link" else "Manual QR (admin)"
-        pnotify(
-            "🛟 <b>Fallback payment ត្រូវបានប្រើ</b> (" + label + ")\n"
-            "👤 <code>" + uid_str + "</code>\n"
-            "📌 Ref: <code>" + ref + "</code>\n"
-            "💰 ចំនួន: <b>$%.2f</b>\n" % amount
-            + "🏦 Provider: <code>" + _tg_escape(str(provider), 40) + "</code>\n"
-            "🔎 <code>" + _tg_escape(str(error) or "unknown", 350) + "</code>\n"
-            "⏳ រង់ចាំ User ផ្ញើ Screenshot — នឹងអនុម័តដោយដៃ"
-        )
-    except Exception:
-        logger.exception("[fallback_payway] admin fallback notice failed ref=%s", ref)
-    if link_off:
-        reason = _fallback_payway_disabled_reason() or "disabled"
-        logger.error("[fallback_payway] skipped ref=%s reason=%s", ref, reason)
-        _fallback_notify_admin_error(ref, "PayWay link fallback skipped", detail=reason)
-    return True
-
-
-def _kai_fallback_guard(provider):
-    """Decorator: an unexpected exception inside a provider sender triggers the fallback."""
-    def deco(fn):
-        def wrapped(uid, amount, *a, **kw):
-            try:
-                return fn(uid, amount, *a, **kw)
-            except Exception as e:
-                logger.exception("[%s] sender crashed", provider)
-                if _kai_payment_fallback(uid, amount, provider, "exception: %s" % e):
-                    return None
-                raise
-        wrapped.__name__ = fn.__name__
-        wrapped.__doc__ = fn.__doc__
-        return wrapped
-    return deco
-
-
-@bot.callback_query_handler(func=lambda c: c.data == "fbpay:cancel")
-def cb_fallback_cancel(call):
-    uid = call.message.chat.id
-    st = waiting.get(uid)
-    if isinstance(st, dict) and st.get("step") == "await_manual_dep_proof" and st.get("fallback_ref"):
-        waiting.pop(uid, None)
-        dep = manual_deps.get(st["fallback_ref"])
-        if dep and dep.get("status") == "awaiting_receipt":
-            dep["status"] = "cancelled"
-            _save(MANUAL_DEP_FILE, manual_deps)
-    bot.answer_callback_query(call.id, "បានបោះបង់")
-    try:
-        bot.send_message(uid, "❌ បានបោះបង់ការដាក់លុយ។", reply_markup=main_kb(uid))
-    except Exception:
-        pass
-
-
-@_kai_fallback_guard("jla")
 def _send_deposit_qr_jla(uid, amount, promo_code_name=None, bonus=0.0, promo_bonus=0.0, auto_bonus=0.0):
     uid_str = str(uid)
     tran_id = f"dep_{uid}_{int(time.time())}"
     data = _jla_create(uid, amount, tran_id, webhook_url=_effective_jla_webhook())
     if not data:
-        if _kai_payment_fallback(uid, amount, "jla", globals().get("_last_jla_error") or "empty response"):
-            return
         bot.send_message(uid, f"❌ <b>JLA Payway បរាជ័យ</b>\n<code>{_tg_escape(_last_jla_error, 180)}</code>", parse_mode="HTML", reply_markup=main_kb(uid))
         return
     dep_id = tran_id
@@ -8246,8 +7805,6 @@ def _send_deposit_qr_jla(uid, amount, promo_code_name=None, bonus=0.0, promo_bon
         except Exception as e:
             logger.warning(f"[jla] qr: {e}")
     if not photo_sent:
-        if _kai_payment_fallback(uid, amount, "jla", "QR image could not be sent"):
-            return
         bot.send_message(uid, cap, parse_mode="HTML", reply_markup=kb)
     try:
         pnotify(f"🆕 <b>JLA Payway</b>\n👤 <code>{uid_str}</code>\n💵 ${float(amount):.2f}\n🔖 <code>{tran_id}</code>")
@@ -8608,7 +8165,6 @@ def _active_pending_deposit(uid):
             return dep, int(remain) + 1
     return None, 0
 
-@_kai_fallback_guard("deposit")
 def _send_deposit_qr(uid, amount, promo_code=None, label="💸 ដាក់លុយ", bonus=0.0, promo_code_name=None,
                       promo_bonus=0.0, auto_bonus=0.0, method="aba"):
     """Create payment QR → send branded QR card to user.
@@ -8648,8 +8204,6 @@ def _send_deposit_qr(uid, amount, promo_code=None, label="💸 ដាក់ល�
         _dep_qr_cooldown[_cd_key] = _now_ts
 
     if method in PAY_METHOD_LABELS and not is_pay_method_enabled(method):
-        if _kai_payment_fallback(uid, amount, method, "payment method disabled by admin"):
-            return
         bot.send_message(uid, "⚠️ វិធីទូទាត់នេះមិនទាន់អាចប្រើបានទេ។")
         return
 
@@ -8679,8 +8233,6 @@ def _send_deposit_qr(uid, amount, promo_code=None, label="💸 ដាក់ល�
         return
     if method == "payway":
         if not payway_usable_for(uid):
-            if _kai_payment_fallback(uid, amount, "payway", "provider disabled or misconfigured"):
-                return
             bot.send_message(uid, "⚠️ វិធីទូទាត់នេះមិនទាន់អាចប្រើបានទេ។")
             return
         _send_deposit_qr_payway(uid, amount, promo_code_name=promo_code_name, bonus=bonus,
@@ -8688,8 +8240,6 @@ def _send_deposit_qr(uid, amount, promo_code=None, label="💸 ដាក់ល�
         return
     if method == "manual":
         if not (manual_qr_cfg.get("enabled") and (manual_qr_cfg.get("photo_id") or manual_qr_cfg.get("photo_path"))):
-            if _kai_payment_fallback(uid, amount, "manual", "manual QR disabled or missing"):
-                return
             bot.send_message(uid, "❌ Manual Deposit មិនទាន់មានទេ។", reply_markup=main_kb(uid))
             return
         waiting[uid] = {"step": "await_manual_dep_proof", "amount": float(amount)}
@@ -8721,8 +8271,6 @@ def _send_deposit_qr(uid, amount, promo_code=None, label="💸 ដាក់ល�
 
 
     # Unknown / removed method (CamRapidPay removed)
-    if _kai_payment_fallback(uid, amount, str(method), "unknown or disabled payment method"):
-        return
     bot.send_message(
         uid,
         "⚠️ វិធីទូទាត់នេះមិនអាចប្រើបានទេ។ សូមជ្រើស <b>ABA PayWay</b> ឬ <b>KHPAY</b>។",
@@ -8826,7 +8374,6 @@ def _aba_create(uid, amount, username, _attempt=1):
 # ===== END KAI QR FIX =====
 
 
-@_kai_fallback_guard("aba")
 def _send_deposit_qr_aba(uid, amount, promo_code_name=None, bonus=0.0, promo_bonus=0.0, auto_bonus=0.0):
     """Create ABA PayWay (KHMER SYSTEM) payment QR and send to user."""
     uid_str = str(uid)
@@ -8843,13 +8390,6 @@ def _send_deposit_qr_aba(uid, amount, promo_code_name=None, bonus=0.0, promo_bon
 
     data = _aba_create(uid, amount, username)
     if not data:
-        if _kai_payment_fallback(uid, amount, "aba", globals().get("_last_aba_error") or "empty response"):
-            if _gen_msg:
-                try:
-                    bot.delete_message(uid, _gen_msg.message_id)
-                except Exception:
-                    pass
-            return
         if _gen_msg:
             try:
                 bot.delete_message(uid, _gen_msg.message_id)
@@ -9021,13 +8561,9 @@ def _send_deposit_qr_aba(uid, amount, promo_code_name=None, bonus=0.0, promo_bon
             except Exception as e:
                 logger.warning(f"[deposit_qr_aba] qrcode fallback: {e}")
         if not sent_ok:
-            if _kai_payment_fallback(uid, amount, "aba", "QR image could not be sent"):
-                return
             bot.send_message(uid, cap, parse_mode="HTML", reply_markup=kb_pay)
 
     if not payment_id:
-        if _kai_payment_fallback(uid, amount, "aba", "provider returned no payment_id"):
-            return
         bot.send_message(
             uid,
             "⚠️ <b>ABA PayWay មិនបាន Return payment_id!</b>\nសូមទាក់ទង Admin",
@@ -9127,7 +8663,6 @@ def _rielpay_check(payment_id) -> bool:
         return False
 
 
-@_kai_fallback_guard("rielpay")
 def _send_deposit_qr_rielpay(uid, amount, promo_code_name=None, bonus=0.0, promo_bonus=0.0, auto_bonus=0.0):
     """Create RielPay KHQR and send to user — auto-credit on paid."""
     uid_str = str(uid)
@@ -9139,11 +8674,6 @@ def _send_deposit_qr_rielpay(uid, amount, promo_code_name=None, bonus=0.0, promo
 
     data = _rielpay_create(uid, amount, description=f"Kai deposit uid={uid}")
     if not data:
-        if _kai_payment_fallback(uid, amount, "rielpay", globals().get("_last_rielpay_error") or "empty response"):
-            if _gen_msg:
-                try: bot.delete_message(uid, _gen_msg.message_id)
-                except Exception: pass
-            return
         if _gen_msg:
             try: bot.delete_message(uid, _gen_msg.message_id)
             except Exception: pass
@@ -9276,8 +8806,6 @@ def _send_deposit_qr_rielpay(uid, amount, promo_code_name=None, bonus=0.0, promo
         except Exception as e:
             logger.warning(f"[rielpay] local qr: {e}")
     if not photo_sent:
-        if _kai_payment_fallback(uid, amount, "rielpay", "QR image could not be sent"):
-            return
         bot.send_message(uid, caption, parse_mode="HTML", reply_markup=kb_pay)
 
     try:
@@ -9403,7 +8931,6 @@ def _dalo_check(payment_id) -> bool:
         return False
 
 
-@_kai_fallback_guard("dalo")
 def _send_deposit_qr_dalo(uid, amount, promo_code_name=None, bonus=0.0, promo_bonus=0.0, auto_bonus=0.0):
     """Create Dalo KHQR and send as ABA PayWay — auto-credit when paid."""
     uid_str = str(uid)
@@ -9420,8 +8947,6 @@ def _send_deposit_qr_dalo(uid, amount, promo_code_name=None, bonus=0.0, promo_bo
         except Exception:
             pass
     if not data:
-        if _kai_payment_fallback(uid, amount, "dalo", globals().get("_last_dalo_error") or "empty response"):
-            return
         err = globals().get("_last_dalo_error") or "unknown"
         bot.send_message(
             uid,
@@ -9495,8 +9020,6 @@ def _send_deposit_qr_dalo(uid, amount, promo_code_name=None, bonus=0.0, promo_bo
         except Exception as e:
             logger.warning(f"[dalo] qr: {e}")
     if not photo_sent:
-        if _kai_payment_fallback(uid, amount, "dalo", "QR image could not be sent"):
-            return
         url = data.get("checkout_url") or data.get("qr_image_url") or ""
         kb = kb_pay
         if str(url).startswith("http"):
@@ -9524,7 +9047,6 @@ def _send_deposit_qr_dalo(uid, amount, promo_code_name=None, bonus=0.0, promo_bo
 
 
 
-@_kai_fallback_guard("khqrpay")
 def _send_deposit_qr_khqrpay(uid, amount, promo_code_name=None, bonus=0.0, promo_bonus=0.0, auto_bonus=0.0):
     """Create a KHQRPay KHQR and send it to the user — auto-credit when paid."""
     uid_str = str(uid)
@@ -9539,8 +9061,6 @@ def _send_deposit_qr_khqrpay(uid, amount, promo_code_name=None, bonus=0.0, promo
         try: bot.delete_message(uid, _gen_msg.message_id)
         except Exception: pass
     if not data:
-        if _kai_payment_fallback(uid, amount, "khqrpay", globals().get("_last_khqrpay_error") or "empty response"):
-            return
         err = globals().get("_last_khqrpay_error") or "unknown"
         bot.send_message(uid, "⚠️ <b>មិនអាចបង្កើត QR (ABA PayWay) បានទេ</b>\n"
                               "សូមទាក់ទង Admin ឬព្យាយាមម្តងទៀត។", parse_mode="HTML")
@@ -9596,8 +9116,6 @@ def _send_deposit_qr_khqrpay(uid, amount, promo_code_name=None, bonus=0.0, promo
         except Exception as e:
             logger.warning(f"[khqrpay] qr: {e}")
     if not photo_sent:
-        if _kai_payment_fallback(uid, amount, "khqrpay", "QR image could not be sent"):
-            return
         url = data.get("checkout_url") or ""
         kb = None
         if url.startswith("http"):
@@ -9617,7 +9135,6 @@ def _send_deposit_qr_khqrpay(uid, amount, promo_code_name=None, bonus=0.0, promo
         logger.error(f"[khqrpay] watch start: {e}")
 
 
-@_kai_fallback_guard("khpay")
 def _send_deposit_qr_khpay(uid, amount, promo_code_name=None, bonus=0.0, promo_bonus=0.0, auto_bonus=0.0):
     """Create payment via KHPAY → QR + ប៊ូតុងបើក ABA Mobile.
     Telegram មិនទទួល abamobilebank:// ជា button URL — ប្រើ HTTPS /open-aba
@@ -9631,11 +9148,6 @@ def _send_deposit_qr_khpay(uid, amount, promo_code_name=None, bonus=0.0, promo_b
         logger.debug(f"[silent] {_e}")
     data = _khpay_create(uid, amount, note=f"TopUp uid={uid}")
     if not data:
-        if _kai_payment_fallback(uid, amount, "khpay", globals().get("_last_khpay_error") or "empty response"):
-            if _gen_msg:
-                try: bot.delete_message(uid, _gen_msg.message_id)
-                except Exception: pass
-            return
         if _gen_msg:
             try: bot.delete_message(uid, _gen_msg.message_id)
             except Exception: pass
@@ -9735,8 +9247,6 @@ def _send_deposit_qr_khpay(uid, amount, promo_code_name=None, bonus=0.0, promo_b
         except Exception as e:
             logger.warning(f"[khpay] qrcode: {e}")
     if not photo_sent:
-        if _kai_payment_fallback(uid, amount, "khpay", "QR image could not be sent"):
-            return
         extra = f"\n\n🔗 {pay_url}" if pay_url else ""
         sent_msg = bot.send_message(uid, caption + extra, parse_mode="HTML", reply_markup=kb_pay)
 
@@ -9775,14 +9285,11 @@ def _send_deposit_qr_khpay(uid, amount, promo_code_name=None, bonus=0.0, promo_b
                      kwargs={"checker": _khpay_check}, daemon=True).start()
 
 
-@_kai_fallback_guard("payway")
 def _send_deposit_qr_payway(uid, amount, promo_code_name=None, bonus=0.0, promo_bonus=0.0, auto_bonus=0.0):
     """Official ABA PayWay QR API (payway_official.py) → KHQR image + OPEN ABA button + poll."""
     uid_str = str(uid)
     data = _pw.create_qr(uid, amount) if _pw else None
     if not data:
-        if _kai_payment_fallback(uid, amount, "payway", getattr(_pw, "last_error", "") or "empty response"):
-            return
         bot.send_message(uid, "⚠️ <b>មានបញ្ហា Generate QR (ABA PayWay)!</b>\nសូមព្យាយាមម្តងទៀត ឬ ទាក់ទង Admin", parse_mode="HTML")
         try:
             pnotify(f"⚠️ <b>ABA PayWay (official) បរាជ័យ</b>\n👤 <code>{uid_str}</code> — ${amount:.2f}\n"
@@ -9841,8 +9348,6 @@ def _send_deposit_qr_payway(uid, amount, promo_code_name=None, bonus=0.0, promo_
         except Exception as e:
             logger.warning(f"[payway] qrcode: {e}")
     if not sent:
-        if _kai_payment_fallback(uid, amount, "payway", "QR image could not be sent"):
-            return
         bot.send_message(uid, caption, parse_mode="HTML", reply_markup=kb_pay)
     try:
         pnotify(f"🆕 <b>QR ABA PayWay</b>\n👤 <code>{uid_str}</code>\n💵 ${amount:.2f}\n🔖 <code>{reference}</code>")
@@ -9899,12 +9404,6 @@ def _process_deposit(uid, uid_str, amount, promo_code=None, method=None):
         if dalo_ok:     available.append(("dalo", "💳 ABA PayWay · Auto QR", "primary"))
         if khqrpay_ok:  available.append(("khqrpay", "💳 ABA PayWay · Auto QR", "primary"))
         if payway_ok:   available.append(("payway", "🏦 ABA PayWay Official · KHQR", "active"))
-        # No automatic provider is available: use the PayWay link card directly.
-        # The admin manual QR remains the secondary fallback inside _kai_payment_fallback.
-        if not available:
-            _pending_dep_choice.pop(uid, None)
-            if _kai_payment_fallback(uid, amount, "none", "all automatic payment methods disabled or unavailable"):
-                return
         try:
             if manual_qr_cfg.get("enabled") and (manual_qr_cfg.get("photo_id") or manual_qr_cfg.get("photo_path")):
                 available.append(("manual", "🖼 Manual QR · ផ្ញើភស្តុតាង", "progress"))
@@ -9950,8 +9449,6 @@ def _process_deposit(uid, uid_str, amount, promo_code=None, method=None):
                 f"toggle={is_pay_method_enabled('khpay')}"
             )
             logger.warning(f"[deposit] no method uid={uid} {_dbg}")
-            if _kai_payment_fallback(uid, amount, "none", "no payment method available: " + _dbg):
-                return
             bot.send_message(uid,
                 ("⚠️ <b>មិនមានវិធីទូទាត់នៅពេលនេះទេ។</b>\n"
                  "សូមទាក់ទង Admin ឬព្យាយាមម្ដងទៀតនៅពេលក្រោយ។")
@@ -10419,7 +9916,6 @@ def admin_finance_kb():
     kb.row(KeyboardButton("🎁 Bonus ដាក់លុយ", color="progress"),
            KeyboardButton("🏷️ បញ្ចុះតម្លៃ User", color="progress"))
     kb.row(KeyboardButton("🧾 QR ដាក់លុយដោយដៃ", color="active"))
-    kb.row(KeyboardButton("🛟 PayWay Link Fallback", color="active"))
     kb.row(KeyboardButton("🏠 Admin Menu", color="inactive"))
     return kb
 
@@ -10586,10 +10082,9 @@ def deposit_amt_kb(uid=None, promo_code=None):
         "✏️ ចំនួនផ្សេង" if lang=="kh" else "✏️ Custom Amount",
         callback_data="dep:custom", color="progress")])
     if manual_qr_cfg.get("enabled") and manual_qr_cfg.get("photo_id"):
-        if not (_fallback_payway_link() and not any(is_pay_method_enabled(m) for m in PAY_METHOD_LABELS)):
-            btns.append([InlineKeyboardButton(
-                "🧾 ដាក់លុយដោយដៃ (Manual)" if lang=="kh" else "🧾 Manual Deposit",
-                callback_data="dep:manual", color="active")])
+        btns.append([InlineKeyboardButton(
+            "🧾 ដាក់លុយដោយដៃ (Manual)" if lang=="kh" else "🧾 Manual Deposit",
+            callback_data="dep:manual", color="active")])
     return InlineKeyboardMarkup(btns)
 
 def admin_bal_amt_kb(target, kind):
@@ -11447,74 +10942,6 @@ def cb_mqr_admin(call):
             logger.debug(f"[silent] {_e}")
 
 
-def _fallback_payway_admin_kb():
-    kb = InlineKeyboardMarkup()
-    kb.add(InlineKeyboardButton("✏️ ប្តូរ Link", callback_data="fbset:link", color="active"))
-    kb.add(InlineKeyboardButton("✏️ ប្តូរឈ្មោះ Merchant", callback_data="fbset:merchant", color="active"))
-    if _fallback_payway_link():
-        kb.add(InlineKeyboardButton("🔴 បិទ PayWay Link Fallback", callback_data="fbset:off", color="danger"))
-    else:
-        kb.add(InlineKeyboardButton("🟢 បើក PayWay Link Fallback", callback_data="fbset:on", color="success"))
-    kb.add(InlineKeyboardButton("↩️ ប្រើ Link លំនាំដើម", callback_data="fbset:reset", color="active"))
-    return kb
-
-
-def _fallback_payway_status_text():
-    link = _fallback_payway_link()
-    cfg = fallback_payway_cfg if isinstance(fallback_payway_cfg, dict) else {}
-    src = "Admin" if ("link" in cfg or cfg.get("disabled")) else "env / default"
-    return (
-        "🛟 <b>PayWay Link Fallback</b>\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "ប្រើពេលប្រព័ន្ធទូទាត់បរាជ័យ: ផ្ញើ QR នៃ Link នេះឲ្យ User ស្កេន រួចផ្ញើ Screenshot មក Admin អនុម័ត។\n"
-        f"ស្ថានភាព: {'🟢 បើក' if link else '🔴 បិទ'}\n"
-        f"Link: <code>{_tg_escape(link or '(បិទ)', 200)}</code>\n"
-        f"Merchant: <b>{_tg_escape(_fallback_payway_merchant(), 80)}</b>\n"
-        f"ប្រភព: {src}\n\n"
-        "👇 គ្រប់គ្រង:"
-    )
-
-
-@bot.callback_query_handler(func=lambda c: c.data.startswith("fbset:"))
-def cb_fallback_payway_admin(call):
-    uid = call.message.chat.id
-    if uid != ADMIN_ID:
-        bot.answer_callback_query(call.id)
-        return
-    action = call.data.split(":", 1)[1]
-    if action == "link":
-        bot.answer_callback_query(call.id)
-        waiting[uid] = "await_fallback_payway_link"
-        bot.send_message(uid, "✏️ សូមផ្ញើ ABA PayWay link ថ្មី (https://...) ឬផ្ញើ <code>off</code> ដើម្បីបិទ:",
-                         parse_mode="HTML", reply_markup=cancel_kb())
-        return
-    if action == "merchant":
-        bot.answer_callback_query(call.id)
-        waiting[uid] = "await_fallback_payway_merchant"
-        bot.send_message(uid, "✏️ សូមផ្ញើឈ្មោះ Merchant ដែលបង្ហាញលើ QR:", reply_markup=cancel_kb())
-        return
-    if action == "off":
-        fallback_payway_cfg["disabled"] = True
-    elif action == "on":
-        fallback_payway_cfg["disabled"] = False
-        if not _fallback_payway_link():
-            fallback_payway_cfg["link"] = FALLBACK_PAYWAY_DEFAULT_LINK
-    elif action == "reset":
-        fallback_payway_cfg.pop("link", None)
-        fallback_payway_cfg.pop("disabled", None)
-        fallback_payway_cfg.pop("merchant", None)
-    _save(FALLBACK_PAYWAY_CFG_FILE, fallback_payway_cfg)
-    _fallback_card_cache.clear()
-    start_fallback_cache_warm()
-    bot.answer_callback_query(call.id, "✅ រួចរាល់")
-    try:
-        bot.edit_message_text(_fallback_payway_status_text(), chat_id=uid,
-                              message_id=call.message.message_id, parse_mode="HTML",
-                              reply_markup=_fallback_payway_admin_kb())
-    except Exception as _e:
-        logger.debug("[silent] %s", _e)
-
-
 # ═══════════════════════════════════════════════════════════
 #  FORCE-SUBSCRIBE (ការពារ User ក្លែងក្លាយ) — តម្រូវឲ្យ User ចូល Channel
 #  មុននឹងប្រើប្រាស់ Bot បាន។ Admin/Sub-admin មិនប៉ះពាល់ទេ។
@@ -11900,18 +11327,7 @@ def cb_dep(call):
 
     # ── Manual Deposit (QR ថេរ + ភស្តុតាង) ──
     if val == "manual":
-        if _fallback_payway_link() and not any(is_pay_method_enabled(m) for m in PAY_METHOD_LABELS):
-            waiting.pop(uid, None)
-            bot.send_message(uid, "💸 " + ("ជ្រើស ចំនួន:" if lang == "kh" else "Choose Amount:"),
-                             reply_markup=deposit_amt_kb(uid))
-            return
         if not (manual_qr_cfg.get("enabled") and manual_qr_cfg.get("photo_id")):
-            if _fallback_payway_link():
-                waiting[uid] = {"step": "dep_custom_amt"}
-                bot.send_message(uid,
-                    "✏️ <b>វាយចំនួន (USD):</b>" if lang == "kh" else "✏️ <b>Enter amount (USD):</b>",
-                    parse_mode="HTML", reply_markup=cancel_kb())
-                return
             bot.send_message(uid, "❌ Manual Deposit មិនទាន់មានទេ។", reply_markup=main_kb(uid))
             return
         waiting[uid] = "await_manual_dep_amount"
@@ -11957,11 +11373,6 @@ def _process_mdep_action(call, tb):
         bonus = _auto_dep_bonus(amount)
         total = round(amount + bonus, 2)
         add_bal(target_uid, total)
-        if dep.get("fallback"):
-            try:
-                _ca_after_deposit(target_uid)
-            except Exception as _e:
-                logger.debug("[fallback] continue purchase: %s", _e)
         dep["status"] = "approved"; dep["approved_amount"] = total
         _save(MANUAL_DEP_FILE, manual_deps)
         tb.answer_callback_query(call.id, "✅ អនុម័តរួច")
@@ -14672,17 +14083,12 @@ def handle_photo(message):
     if isinstance(step, dict) and step.get("step") == "await_manual_dep_proof":
         amount   = float(step.get("amount", 0))
         uid_str  = str(uid)
-        dep_id   = step.get("fallback_ref") or _gen_manual_dep_id()
+        dep_id   = _gen_manual_dep_id()
         proof_id = message.photo[-1].file_id
-        _prev = manual_deps.get(dep_id) if step.get("fallback_ref") else None
         manual_deps[dep_id] = {
             "uid": uid_str, "amount": amount, "proof_photo_id": proof_id,
             "status": "pending", "ts": int(time.time()),
         }
-        if isinstance(_prev, dict):
-            manual_deps[dep_id]["fallback"] = _prev.get("fallback") or step.get("fallback_kind")
-            manual_deps[dep_id]["provider"] = _prev.get("provider") or step.get("provider")
-            manual_deps[dep_id]["error"] = _prev.get("error", "")
         _save(MANUAL_DEP_FILE, manual_deps)
         waiting.pop(uid, None)
         bot.send_message(uid,
@@ -14703,10 +14109,7 @@ def handle_photo(message):
                 caption=f"🧾 <b>សំណើដាក់លុយដោយដៃ ថ្មី!</b>\n"
                         f"👤 {name} (<code>{uid_str}</code>)\n"
                         f"💰 ចំនួន: <b>${amount:.2f}</b>\n"
-                        f"📌 Ref: <code>{dep_id}</code>"
-                        + (("\\n🛟 Fallback: " + str(manual_deps[dep_id].get("fallback"))
-                            + " · Provider: " + _tg_escape(str(manual_deps[dep_id].get("provider") or ""), 40))
-                           if manual_deps[dep_id].get("fallback") else ""),
+                        f"📌 Ref: <code>{dep_id}</code>",
                 reply_markup=kb)
         except Exception as _e:
             logger.debug(f"[silent] {_e}")
@@ -15936,35 +15339,6 @@ def handle_msg(message):
                 bot.send_message(uid, "❌ ត្រូវជាលេខ 0-23", reply_markup=cancel_kb())
             return
 
-        if uid == ADMIN_ID and step == "await_fallback_payway_link":
-            val = text.strip()
-            if val.lower() in ("off", "0", "disable", "បិទ"):
-                fallback_payway_cfg["disabled"] = True
-            elif val.startswith("http://") or val.startswith("https://"):
-                fallback_payway_cfg["link"] = val
-                fallback_payway_cfg["disabled"] = False
-            else:
-                bot.send_message(uid, "❌ សូមផ្ញើ Link ដែលចាប់ផ្តើមដោយ https:// ឬ <code>off</code>",
-                                 parse_mode="HTML", reply_markup=cancel_kb())
-                return
-            _save(FALLBACK_PAYWAY_CFG_FILE, fallback_payway_cfg)
-            _fallback_card_cache.clear()
-            start_fallback_cache_warm()
-            waiting.pop(uid, None)
-            bot.send_message(uid, _fallback_payway_status_text(), parse_mode="HTML",
-                             reply_markup=_fallback_payway_admin_kb())
-            return
-
-        if uid == ADMIN_ID and step == "await_fallback_payway_merchant":
-            fallback_payway_cfg["merchant"] = text.strip()[:60]
-            _save(FALLBACK_PAYWAY_CFG_FILE, fallback_payway_cfg)
-            _fallback_card_cache.clear()
-            start_fallback_cache_warm()
-            waiting.pop(uid, None)
-            bot.send_message(uid, _fallback_payway_status_text(), parse_mode="HTML",
-                             reply_markup=_fallback_payway_admin_kb())
-            return
-
         if step == "await_manual_qr_info":
             manual_qr_cfg["info"] = text.strip()
             _save(MANUAL_QR_FILE, manual_qr_cfg)
@@ -16409,11 +15783,6 @@ def handle_msg(message):
 
         if text == "🧾 QR ដាក់លុយដោយដៃ":
             bot.send_message(uid, _manual_qr_status_text(), parse_mode="HTML", reply_markup=manual_qr_admin_kb())
-            return
-
-        if text == "🛟 PayWay Link Fallback":
-            bot.send_message(uid, _fallback_payway_status_text(), parse_mode="HTML",
-                             reply_markup=_fallback_payway_admin_kb())
             return
 
         if text == "🎁 Bonus ដាក់លុយ":
@@ -17461,11 +16830,6 @@ def handle_msg(message):
             bot.send_message(uid,
                 f"❌ Balance មិនគ្រប់!\n💳 ${bal(uid):.2f} | Need: ${price:.2f}",
                 parse_mode="HTML", reply_markup=main_kb(uid))
-            if _fallback_payway_link():
-                import math as _math
-                _short = _math.ceil(max(0.0, float(price) - float(bal(uid))) * 100 - 1e-7) / 100.0
-                if _short > 0 and not any(is_pay_method_enabled(_m) for _m in PAY_METHOD_LABELS):
-                    _process_deposit(uid, uid_str, _short, None)
             # ជូនដំណឹង Admin ថា User ចង់ Order ប៉ុន្តែលុយមិនគ្រប់ — ជា lead ល្អ
             # សម្រាប់ Admin ទាក់ទងទៅ User ដើម្បីលើកទឹកចិត្តឲ្យបញ្ចូលលុយ
             try: onotify(
@@ -18278,9 +17642,7 @@ def cmd_pay_debug(message):
             elif cam and is_pay_method_enabled("camrapid"):
                 _send_deposit_qr(uid, 0.10, method="camrapid")
             else:
-                if not (_fallback_payway_link() and _kai_payment_fallback(
-                        uid, 0.10, "none", "paytest: all payment methods disabled or unavailable")):
-                    bot.send_message(uid, "❌ គ្មាន method ណាមួយ ready — ប្រើ /paystatus")
+                bot.send_message(uid, "❌ គ្មាន method ណាមួយ ready — ប្រើ /paystatus")
         except Exception as e:
             logger.exception(f"[paytest] {e}")
             bot.send_message(uid, f"❌ paytest error:\n<code>{type(e).__name__}: {e}</code>", parse_mode="HTML")
@@ -18809,7 +18171,6 @@ if __name__ == "__main__":
     logger.info(f"📊 Services loaded: {len(smm_services)}")
     _warm_stripped_text_map()
     threading.Thread(target=run_flask, daemon=True).start()
-    start_fallback_cache_warm()
     threading.Thread(target=_self_ping, daemon=True).start()
     threading.Thread(target=_smm_order_watcher, daemon=True).start()
     threading.Thread(target=_smm_queue_watcher, daemon=True).start()
