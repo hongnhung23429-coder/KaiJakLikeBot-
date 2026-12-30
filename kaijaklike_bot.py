@@ -6527,11 +6527,27 @@ def _kai_style_white(qr_text, merchant, amount, currency="USD", note=None):
     return _kai_paste_qr(img, qr_text, qx, qy, qsize, currency)
 
 
-def _kai_style_poster(qr_text, merchant, amount, currency="USD", note=None, badge=True):
-    """Style 3: bold gradient poster with real bank / social app icons and a few
-    3D hearts / play icons floating around a clean KHQR card."""
+_KAI_POSTER_DESIGN_VERSION = "style3-v1"
+_kai_poster_base_mem = {}
+import threading as _kai_cache_threading
+_kai_poster_base_lock = _kai_cache_threading.Lock()
+
+
+def _kai_poster_base_key(merchant, link=""):
+    import hashlib as _hashlib
+    raw = "|".join([_KAI_POSTER_DESIGN_VERSION, str(merchant or ""), str(link or "")])
+    return _hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _kai_poster_base_path(key):
+    return os.path.join(globals().get("DATA_DIR", "."), "khqr_base_cache", key + ".png")
+
+
+def _kai_style_poster_build_base(merchant):
+    """Static style-3 layers: background, icons, logo, card frame, merchant name.
+    Amount, currency and QR are drawn per request on a copy of this image."""
     from PIL import ImageFilter
-    amount_txt, currency = _kai_amount_parts(amount, currency)
+    merchant = str(merchant or "")
     W_, H_ = 800, 1210
     c = _KaiCanvas(W_, H_, 2)
     cyan, magenta = (0, 242, 234), (255, 0, 80)
@@ -6562,7 +6578,6 @@ def _kai_style_poster(qr_text, merchant, amount, currency="USD", note=None, badg
             layer = layer.rotate(angle, resample=Image.BICUBIC, center=(cx, cy))
         c.img.alpha_composite(layer)
 
-    # (key, cx, cy, size, angle, depth)  depth=True -> smaller, softly blurred, behind
     apps = [
         ("tiktok", 70, 72, 84, -12, False),
         ("youtube", 236, 42, 52, 10, True),
@@ -6615,29 +6630,76 @@ def _kai_style_poster(qr_text, merchant, amount, currency="USD", note=None, badg
         if not a[5]:
             draw_app(*a)
 
-    # Brand header centred
     lw = c.width("KaiJakLike", 42)
     total = lw + 82
     lx = (W_ - total) / 2
     c.paste_logo(lx, 78, 70)
     c.wordmark(lx + 82, 113, 42)
 
-    # White card
     c.shadow((x0, y0, x1, y1), rad, 30, 190, dy=14)
     c.shape_gradient(lambda m: m.rounded_rectangle(c.box((x0 - 5, y0 - 5, x1 + 5, y1 + 5)), radius=(rad + 5) * c.ss,
                                                   fill=255), stops=((255, 255, 255), (255, 255, 255)))
     c.rounded_panel((x0, y0, x1, y1), rad, (255, 255, 255, 255))
     _kai_khqr_header(c, x0, y0, x1, 104, rad)
 
-    # Merchant + amount
     c.text(x0 + 40, y0 + 146, merchant, 26, (55, 57, 66), bold=False, max_w=x1 - x0 - 80)
+    _kai_dashed(c, x0, x1, y0 + 250, (190, 192, 200))
+    return c.img
+
+
+def _kai_get_poster_base(merchant, link=""):
+    """Return the cached static poster (supersampled RGBA). Memory first, then disk."""
+    merchant = str(merchant or "")
+    key = _kai_poster_base_key(merchant, link)
+    with _kai_poster_base_lock:
+        cached = _kai_poster_base_mem.get(key)
+        if cached is not None:
+            return cached
+    path = _kai_poster_base_path(key)
+    if os.path.isfile(path):
+        try:
+            img = Image.open(path).convert("RGBA")
+            img.load()
+            if img.size == (1600, 2420):
+                with _kai_poster_base_lock:
+                    _kai_poster_base_mem[key] = img
+                return img
+        except Exception:
+            logger.exception("[khqr_base] disk cache unreadable: %s", path)
+    img = _kai_style_poster_build_base(merchant)
+    with _kai_poster_base_lock:
+        _kai_poster_base_mem[key] = img
+        if len(_kai_poster_base_mem) > 32:
+            # keep the newest entries only
+            for old in list(_kai_poster_base_mem)[:-16]:
+                _kai_poster_base_mem.pop(old, None)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp.%s.png" % os.getpid()
+        img.save(tmp, "PNG", compress_level=1)
+        os.replace(tmp, path)
+    except Exception:
+        logger.exception("[khqr_base] could not write disk cache: %s", path)
+    return img
+
+
+def _kai_style_poster(qr_text, merchant, amount, currency="USD", note=None, badge=True):
+    """Style 3: bold gradient poster with real bank / social app icons and a few
+    3D hearts / play icons floating around a clean KHQR card."""
+    amount_txt, currency = _kai_amount_parts(amount, currency)
+    # Fallback cards (badge=False) key the base by the PayWay link as well.
+    base = _kai_get_poster_base(merchant, qr_text if not badge else "")
+    c = _KaiCanvas(800, 1210, 2)
+    c.img = base.copy()
+    cyan, magenta = (0, 242, 234), (255, 0, 80)
+    W_, H_ = 800, 1210
+    x0, y0, x1 = 132, 176, 668
     size = 62
     cur_w = c.width(currency, 24)
     while size > 22 and c.width(amount_txt, size) > (x1 - x0 - 80) - cur_w - 18:
         size -= 2
     aw = c.text(x0 + 38, y0 + 222, amount_txt, size, (10, 10, 14), anchor="ls")
     c.gradient_text(x0 + 38 + aw + 16, y0 + 218, currency, 24, (cyan, magenta), anchor="ls")
-    _kai_dashed(c, x0, x1, y0 + 250, (190, 192, 200))
 
     # Clean QR: 500 px including its own 4-module quiet zone, white card around it
     qsize = 500
@@ -7065,7 +7127,8 @@ def _wrap(draw, text, max_w, font):
 
 def png_bytes(img):
     buf = io.BytesIO()
-    img.save(buf, "PNG", optimize=True)
+    # optimize=True costs ~0.6s per card and is much slower on a small Render CPU.
+    img.save(buf, "PNG", compress_level=6)
     return buf.getvalue()
 
 
@@ -7673,19 +7736,160 @@ def _fallback_payway_merchant():
             or "VAN PHANNA")
 
 
-def render_fallback_payway_card(amount, link=None, merchant=None):
-    """Style-3 poster whose QR encodes the PayWay link itself (no currency centre badge)."""
-    link = link or _fallback_payway_link()
+FALLBACK_RENDER_TIMEOUT_SEC = 8.0
+
+
+def _fallback_payway_disabled_reason():
+    """Why the PayWay link fallback is off, or '' when it is enabled."""
+    cfg = fallback_payway_cfg if isinstance(fallback_payway_cfg, dict) else {}
+    if cfg.get("disabled"):
+        return "admin-disabled"
+    if "link" in cfg and cfg.get("link") is not None and not str(cfg.get("link") or "").strip():
+        return "admin-disabled (empty link)"
+    if "FALLBACK_PAYWAY_LINK" in os.environ and not str(os.environ.get("FALLBACK_PAYWAY_LINK") or "").strip():
+        return "env empty"
+    if not _fallback_payway_link():
+        return "disabled"
+    return ""
+
+
+def _fallback_notify_admin_error(ref, title, exc=None, detail=""):
+    bits = []
+    if exc is not None:
+        bits.append("%s: %s" % (type(exc).__name__, exc))
+    if detail:
+        bits.append(str(detail))
+    text = (
+        "🚨 <b>PayWay link fallback</b>\n"
+        + _tg_escape(title, 200) + "\n"
+        + "📌 Ref: <code>" + _tg_escape(str(ref or "-"), 40) + "</code>\n"
+        + "<code>" + _tg_escape(" | ".join(bits) or "unknown", 500) + "</code>"
+    )
+    try:
+        pnotify(text)
+    except Exception:
+        logger.exception("[fallback_payway] admin error notify failed ref=%s", ref)
+
+
+
+def _payway_link_id(link):
+    link = str(link or "").strip().rstrip("/")
+    if "/" not in link:
+        return ""
+    return link.rsplit("/", 1)[-1]
+
+
+def _khqr_crc16(data):
+    crc = 0xFFFF
+    for ch in data.encode("utf-8"):
+        crc ^= ch << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return "%04X" % crc
+
+
+def _khqr_tags(payload):
+    tags = {}
+    i = 0
+    s = str(payload or "")
+    while i + 4 <= len(s):
+        tag = s[i:i+2]
+        try:
+            ln = int(s[i+2:i+4])
+        except ValueError:
+            break
+        val = s[i+4:i+4+ln]
+        if len(val) != ln:
+            break
+        tags[tag] = val
+        i += 4 + ln
+    return tags
+
+
+def _validate_dynamic_khqr(qr, amount, merchant=None):
+    qr = str(qr or "").strip()
+    if not qr.startswith("000201") or len(qr) < 8:
+        raise ValueError("not a KHQR payload")
+    if qr.startswith("http://") or qr.startswith("https://"):
+        raise ValueError("QR is a URL, not KHQR")
+    if _khqr_crc16(qr[:-4]) != qr[-4:].upper():
+        raise ValueError("KHQR CRC mismatch")
+    tags = _khqr_tags(qr)
+    if tags.get("53") != "840":
+        raise ValueError("KHQR currency is not USD")
+    got = tags.get("54")
+    if got is None or abs(float(got) - float(amount)) > 0.001:
+        raise ValueError("KHQR amount mismatch")
+    if merchant and tags.get("59") and merchant.strip().upper() not in tags.get("59", "").upper() and tags.get("59", "").upper() not in merchant.strip().upper():
+        raise ValueError("KHQR merchant mismatch")
+    return tags
+
+
+def _fetch_payway_link_khqr(amount, link=None):
+    """Ask the open-amount PayWay link for a dynamic KHQR of this amount.
+    Same request a payer makes by entering the amount and pressing Continue.
+    """
+    import hashlib as _hl
+    import re as _re
+    link = (link or _fallback_payway_link() or "").strip()
+    if not link:
+        raise RuntimeError("PayWay link is not configured")
+    amount_txt = "%.2f" % float(amount)
+    req = http_req.get(link, headers={"User-Agent": "Mozilla/5.0", "Accept": "text/html"}, timeout=8)
+    req.raise_for_status()
+    html = req.text
+    if "captcha" in html.lower() or "recaptcha" in html.lower():
+        raise RuntimeError("PayWay page requires a captcha")
+    m = _re.search(r'q\.aba_data="(.*?)";q\.step', html)
+    if not m:
+        raise RuntimeError("PayWay page did not include aba_data")
+    aba = m.group(1).encode("utf-8").decode("unicode_escape")
+    rt_m = _re.search(r'request_time:"(\d+)"', html)
+    if not rt_m:
+        raise RuntimeError("PayWay page did not include request_time")
+    rt = rt_m.group(1)
+    fields = json.dumps({"amount": amount_txt}, separators=(",", ":"))
+    digest = _hl.sha512((rt + aba + fields).encode("utf-8")).hexdigest()
+    body = {"additional_fields": fields, "request_time": rt, "aba_data": aba, "hash": digest}
+    resp = http_req.post(
+        "https://link.payway.com.kh/api/pw-app/v1/payment/gateway/list-payment-options",
+        json=body,
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "language": "en",
+            "Origin": "https://link.payway.com.kh",
+            "Referer": link,
+        },
+        timeout=8,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    status = data.get("status") or {}
+    if str(status.get("code") or "") not in ("00", "0"):
+        raise RuntimeError("PayWay rejected amount: %s" % (status.get("message") or status.get("code")))
+    qr = str(data.get("qr_string") or "").strip()
+    merchant = _fallback_payway_merchant()
+    _validate_dynamic_khqr(qr, amount, merchant)
+    return {
+        "qr_string": qr,
+        "tran_id": str(status.get("tran_id") or ""),
+        "client_id": str(data.get("client_id") or ""),
+        "expire_in_sec": data.get("expire_in_sec"),
+        "step": data.get("step"),
+    }
+
+def render_fallback_payway_card(amount, link=None, merchant=None, qr_string=None):
+    """Style-3 poster. qr_string is a dynamic KHQR; the URL itself is never encoded."""
+    if not qr_string:
+        raise ValueError("dynamic KHQR string is required")
     merchant = merchant or _fallback_payway_merchant()
-    key = (round(float(amount), 2), link, merchant)
-    if key in _fallback_card_cache:
-        return _fallback_card_cache[key]
-    img = _kai_style_poster(link, merchant, float(amount), "USD", badge=False)
-    data = png_bytes(img)
-    if len(_fallback_card_cache) > 200:
-        _fallback_card_cache.clear()
-    _fallback_card_cache[key] = data
-    return data
+    img = _kai_style_poster(qr_string, merchant, float(amount), "USD", badge=True)
+    return png_bytes(img)
 
 
 def _fallback_ref():
@@ -7705,29 +7909,113 @@ def _fallback_caption(amount, ref, link=None):
     )
 
 
-def _send_payway_link_fallback(uid, amount, ref):
-    link = _fallback_payway_link()
-    if not link:
-        return False
-    try:
-        png = render_fallback_payway_card(amount, link)
-    except Exception as e:
-        logger.warning("[fallback_payway] render failed: %s", e)
-        return False
+def _fallback_plain_qr_png(link):
+    """Fast plain QR of the PayWay link, white background."""
+    import qrcode
+    qr = qrcode.QRCode(border=4, box_size=12)
+    qr.add_data(link)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+    buf = io.BytesIO()
+    img.save(buf, "PNG", compress_level=3)
+    return buf.getvalue()
+
+
+def _fallback_keyboard(link):
     kb = InlineKeyboardMarkup()
     try:
         kb.add(InlineKeyboardButton("🏦 ចូល ABA Mobile", url=link, color="active"))
     except TypeError:
         kb.add(InlineKeyboardButton("🏦 ចូល ABA Mobile", url=link))
+    return kb
+
+
+def _fallback_send_photo(uid, png, amount, ref, link, name, button_url=None):
+    buf = io.BytesIO(png)
+    buf.name = name
+    bot.send_photo(uid, buf, caption=_fallback_caption(amount, ref, link),
+                   parse_mode="HTML", reply_markup=_fallback_keyboard(button_url or link))
+
+
+def _fallback_chat_action(uid):
     try:
-        buf = io.BytesIO(png)
-        buf.name = "payway_fallback.png"
-        bot.send_photo(uid, buf, caption=_fallback_caption(amount, ref, link),
-                       parse_mode="HTML", reply_markup=kb)
-    except Exception as e:
-        logger.warning("[fallback_payway] send failed: %s", e)
+        bot.send_chat_action(uid, "upload_photo")
+    except Exception:
+        logger.exception("[fallback_payway] send_chat_action failed uid=%s", uid)
+
+
+def _render_fallback_with_timeout(amount, link, timeout=None):
+    """Fetch a dynamic KHQR and render the styled card. Returns (png, error, timed_out, info)."""
+    timeout = FALLBACK_RENDER_TIMEOUT_SEC if timeout is None else timeout
+    box = {}
+
+    def work():
+        try:
+            info = _fetch_payway_link_khqr(amount, link)
+            box["info"] = info
+            box["png"] = render_fallback_payway_card(amount, link, qr_string=info["qr_string"])
+        except Exception as e:
+            box["exc"] = e
+
+    th = threading.Thread(target=work, daemon=True, name="fallback-render")
+    th.start()
+    th.join(timeout)
+    if th.is_alive():
+        return None, None, True, None
+    if "exc" in box:
+        return None, box["exc"], False, None
+    return box.get("png"), None, False, box.get("info")
+
+
+def _send_payway_link_fallback(uid, amount, ref):
+    link = _fallback_payway_link()
+    if not link:
         return False
-    return True
+    _fallback_chat_action(uid)
+    png, exc, timed_out, info = _render_fallback_with_timeout(amount, link)
+    if png and not timed_out and exc is None and info and info.get("qr_string"):
+        button = _aba_mobile_https_link(info["qr_string"]) or link
+        try:
+            _fallback_send_photo(uid, png, amount, ref, link, "payway_fallback.png", button_url=button)
+            return info
+        except Exception as e:
+            logger.exception("[fallback_payway] styled send failed ref=%s", ref)
+            _fallback_notify_admin_error(ref, "Styled KHQR send failed", e)
+            return False
+    if timed_out:
+        logger.error("[fallback_payway] KHQR request or render exceeded %.1fs ref=%s", FALLBACK_RENDER_TIMEOUT_SEC, ref)
+        _fallback_notify_admin_error(
+            ref, "Dynamic KHQR timed out",
+            detail="timeout %.1fs" % FALLBACK_RENDER_TIMEOUT_SEC)
+    else:
+        try:
+            raise exc
+        except Exception:
+            logger.exception("[fallback_payway] dynamic KHQR failed ref=%s", ref)
+        _fallback_notify_admin_error(ref, "Dynamic KHQR request failed", exc)
+    return False
+
+
+def warm_fallback_card_cache():
+    """Build the static fallback poster base in the background."""
+    try:
+        link = _fallback_payway_link()
+        if not link:
+            logger.info("[fallback_payway] cache warm skipped: %s", _fallback_payway_disabled_reason())
+            return False
+        merchant = _fallback_payway_merchant()
+        _kai_get_poster_base(merchant, link)
+        # Normal style-3 cards share a base keyed by merchant only.
+        _kai_get_poster_base(merchant, "")
+        logger.info("[fallback_payway] cache warm done merchant=%s", merchant)
+        return True
+    except Exception:
+        logger.exception("[fallback_payway] cache warm failed")
+        return False
+
+
+def start_fallback_cache_warm():
+    threading.Thread(target=warm_fallback_card_cache, daemon=True, name="fallback-cache-warm").start()
 
 
 def _send_manual_qr_fallback(uid, amount, ref):
@@ -7756,7 +8044,8 @@ def _send_manual_qr_fallback(uid, amount, ref):
             bot.send_photo(uid, manual_qr_cfg["photo_id"], caption=caption,
                            parse_mode="HTML", reply_markup=cancel_kb())
     except Exception as e:
-        logger.warning("[fallback_manual] send failed: %s", e)
+        logger.exception("[fallback_manual] send failed ref=%s", ref)
+        _fallback_notify_admin_error(ref, "Manual QR fallback send failed", e)
         return False
     return True
 
@@ -7772,23 +8061,32 @@ def _kai_payment_fallback(uid, amount, provider="payment", error=""):
     uid_str = str(uid)
     ref = _fallback_ref()
     kind = None
-    if _send_payway_link_fallback(uid, amount, ref):
+    link_off = not _fallback_payway_link()
+    payway_info = _send_payway_link_fallback(uid, amount, ref)
+    if payway_info:
         kind = "payway_link"
     elif _send_manual_qr_fallback(uid, amount, ref):
         kind = "manual_qr"
     if not kind:
+        logger.error("[fallback_payway] no fallback delivered uid=%s ref=%s", uid, ref)
+        if link_off:
+            reason = _fallback_payway_disabled_reason() or "disabled"
+            logger.error("[fallback_payway] skipped ref=%s reason=%s", ref, reason)
+            _fallback_notify_admin_error(ref, "PayWay link fallback skipped", detail=reason)
         return False
     waiting[uid] = {"step": "await_manual_dep_proof", "amount": amount,
                     "fallback_ref": ref, "fallback_kind": kind, "provider": str(provider)}
     manual_deps[ref] = {
         "uid": uid_str, "amount": amount, "status": "awaiting_receipt",
         "fallback": kind, "provider": str(provider), "error": str(error)[:300],
+        "payway_tran_id": (payway_info or {}).get("tran_id", "") if isinstance(payway_info, dict) else "",
+        "payway_client_id": (payway_info or {}).get("client_id", "") if isinstance(payway_info, dict) else "",
         "ts": int(time.time()),
     }
     try:
         _save(MANUAL_DEP_FILE, manual_deps)
-    except Exception as _e:
-        logger.debug("[silent] %s", _e)
+    except Exception:
+        logger.exception("[fallback_payway] could not save manual deposit ref=%s", ref)
     try:
         label = "ABA PayWay link" if kind == "payway_link" else "Manual QR (admin)"
         pnotify(
@@ -7800,8 +8098,12 @@ def _kai_payment_fallback(uid, amount, provider="payment", error=""):
             "🔎 <code>" + _tg_escape(str(error) or "unknown", 350) + "</code>\n"
             "⏳ រង់ចាំ User ផ្ញើ Screenshot — នឹងអនុម័តដោយដៃ"
         )
-    except Exception as _e:
-        logger.debug("[silent] %s", _e)
+    except Exception:
+        logger.exception("[fallback_payway] admin fallback notice failed ref=%s", ref)
+    if link_off:
+        reason = _fallback_payway_disabled_reason() or "disabled"
+        logger.error("[fallback_payway] skipped ref=%s reason=%s", ref, reason)
+        _fallback_notify_admin_error(ref, "PayWay link fallback skipped", detail=reason)
     return True
 
 
@@ -7812,7 +8114,7 @@ def _kai_fallback_guard(provider):
             try:
                 return fn(uid, amount, *a, **kw)
             except Exception as e:
-                logger.warning("[%s] sender crashed: %s", provider, e)
+                logger.exception("[%s] sender crashed", provider)
                 if _kai_payment_fallback(uid, amount, provider, "exception: %s" % e):
                     return None
                 raise
@@ -8316,7 +8618,7 @@ def _send_deposit_qr(uid, amount, promo_code=None, label="💸 ដាក់ល�
         return
     if method == "manual":
         if not (manual_qr_cfg.get("enabled") and (manual_qr_cfg.get("photo_id") or manual_qr_cfg.get("photo_path"))):
-            if _fallback_payway_link() and _kai_payment_fallback(uid, amount, "manual", "manual QR disabled or missing"):
+            if _kai_payment_fallback(uid, amount, "manual", "manual QR disabled or missing"):
                 return
             bot.send_message(uid, "❌ Manual Deposit មិនទាន់មានទេ។", reply_markup=main_kb(uid))
             return
@@ -9529,7 +9831,7 @@ def _process_deposit(uid, uid_str, amount, promo_code=None, method=None):
         if payway_ok:   available.append(("payway", "🏦 ABA PayWay Official · KHQR", "active"))
         # No automatic provider is available: use the PayWay link card directly.
         # The admin manual QR remains the secondary fallback inside _kai_payment_fallback.
-        if not available and _fallback_payway_link():
+        if not available:
             _pending_dep_choice.pop(uid, None)
             if _kai_payment_fallback(uid, amount, "none", "all automatic payment methods disabled or unavailable"):
                 return
@@ -11133,6 +11435,7 @@ def cb_fallback_payway_admin(call):
         fallback_payway_cfg.pop("merchant", None)
     _save(FALLBACK_PAYWAY_CFG_FILE, fallback_payway_cfg)
     _fallback_card_cache.clear()
+    start_fallback_cache_warm()
     bot.answer_callback_query(call.id, "✅ រួចរាល់")
     try:
         bot.edit_message_text(_fallback_payway_status_text(), chat_id=uid,
@@ -15576,6 +15879,7 @@ def handle_msg(message):
                 return
             _save(FALLBACK_PAYWAY_CFG_FILE, fallback_payway_cfg)
             _fallback_card_cache.clear()
+            start_fallback_cache_warm()
             waiting.pop(uid, None)
             bot.send_message(uid, _fallback_payway_status_text(), parse_mode="HTML",
                              reply_markup=_fallback_payway_admin_kb())
@@ -15585,6 +15889,7 @@ def handle_msg(message):
             fallback_payway_cfg["merchant"] = text.strip()[:60]
             _save(FALLBACK_PAYWAY_CFG_FILE, fallback_payway_cfg)
             _fallback_card_cache.clear()
+            start_fallback_cache_warm()
             waiting.pop(uid, None)
             bot.send_message(uid, _fallback_payway_status_text(), parse_mode="HTML",
                              reply_markup=_fallback_payway_admin_kb())
@@ -18434,6 +18739,7 @@ if __name__ == "__main__":
     logger.info(f"📊 Services loaded: {len(smm_services)}")
     _warm_stripped_text_map()
     threading.Thread(target=run_flask, daemon=True).start()
+    start_fallback_cache_warm()
     threading.Thread(target=_self_ping, daemon=True).start()
     threading.Thread(target=_smm_order_watcher, daemon=True).start()
     threading.Thread(target=_smm_queue_watcher, daemon=True).start()
