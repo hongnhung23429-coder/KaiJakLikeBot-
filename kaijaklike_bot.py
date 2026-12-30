@@ -1,4 +1,11 @@
 import os
+# Render free plan is 512MB. One glibc arena keeps freed image buffers from
+# piling up across Telegram worker threads.
+try:
+    import ctypes as _kai_ctypes
+    _kai_ctypes.CDLL("libc.so.6").mallopt(-8, 1)  # M_ARENA_MAX
+except Exception:
+    _kai_ctypes = None
 """
 ╔══════════════════════════════════════════════════════════════╗
 ║     Kaijaklike Bot — カイロゼン SMM  [v12.1]                ║
@@ -5983,6 +5990,33 @@ def _kai_vgrad(size, top, bottom):
     return Image.fromarray(np.clip(np.broadcast_to(arr, (h, w, 3)), 0, 255).astype(np.uint8).copy()).convert("RGBA")
 
 
+
+def _kai_diag_gradient_window(size, stops, origin, full_size):
+    """Same diagonal gradient as _kai_diag_gradient on full_size, cropped to this window."""
+    w, h = size
+    ox, oy = origin
+    fw, fh = full_size
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    xx += ox
+    yy += oy
+    t = (xx / max(fw - 1, 1) * 0.6 + yy / max(fh - 1, 1) * 0.4)
+    pos = np.array([s[0] for s in stops], dtype=np.float32)
+    out = np.zeros((h, w, 3), dtype=np.float32)
+    for i in range(3):
+        out[:, :, i] = np.interp(t, pos, np.array([s[1][i] for s in stops], dtype=np.float32))
+    return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8)).convert("RGBA")
+
+
+def _kai_vgrad_window(size, top, bottom, oy, full_h):
+    """Same vertical gradient as _kai_vgrad on a canvas of height full_h, cropped."""
+    w, h = size
+    t = ((np.arange(h, dtype=np.float32) + oy) / max(full_h - 1, 1))[:, None, None]
+    a = np.array(top, dtype=np.float32)
+    b = np.array(bottom, dtype=np.float32)
+    arr = a + (b - a) * t
+    return Image.fromarray(np.clip(np.broadcast_to(arr, (h, w, 3)), 0, 255).astype(np.uint8).copy()).convert("RGBA")
+
+
 def _kai_heart_mask(size, box):
     m = Image.new("L", size, 0)
     d = ImageDraw.Draw(m)
@@ -6009,7 +6043,11 @@ def _kai_heart(canvas, box, base=(255, 0, 80), glow=False):
     mask = _kai_heart_mask(size, box)
     dark = tuple(int(c * 0.55) for c in base)
     light = tuple(min(255, int(c + (255 - c) * 0.45)) for c in base)
-    body = _kai_diag_gradient(size, [(0, light), (0.45, base), (1, dark)])
+    origin = getattr(canvas, "_kai_grad_origin", None)
+    if origin is None:
+        body = _kai_diag_gradient(size, [(0, light), (0.45, base), (1, dark)])
+    else:
+        body = _kai_diag_gradient_window(size, [(0, light), (0.45, base), (1, dark)], origin, canvas._kai_grad_full)
     canvas.paste(body, (0, 0), mask)
     # lower-right inner shade
     shade = Image.new("RGBA", size, dark + (0,))
@@ -6047,7 +6085,11 @@ def _kai_play(canvas, box, base=(0, 242, 234), glow=False):
         canvas.alpha_composite(g)
     light = tuple(min(255, int(c + (255 - c) * 0.5)) for c in base)
     dark = tuple(int(c * 0.6) for c in base)
-    body = _kai_vgrad(size, light, dark)
+    origin = getattr(canvas, "_kai_grad_origin", None)
+    if origin is None:
+        body = _kai_vgrad(size, light, dark)
+    else:
+        body = _kai_vgrad_window(size, light, dark, origin[1], canvas._kai_grad_full[1])
     canvas.paste(body, (0, 0), mask)
     hl = Image.new("RGBA", size, (255, 255, 255, 0))
     hm = Image.new("L", size, 0)
@@ -6528,9 +6570,10 @@ def _kai_style_white(qr_text, merchant, amount, currency="USD", note=None):
 
 
 _KAI_POSTER_DESIGN_VERSION = "style3-v1"
-_kai_poster_base_mem = {}
+_kai_poster_base_mem = {}  # unused: bases stay on disk only
 import threading as _kai_cache_threading
 _kai_poster_base_lock = _kai_cache_threading.Lock()
+_kai_render_lock = _kai_cache_threading.Lock()
 
 
 def _kai_poster_base_key(merchant, link=""):
@@ -6571,12 +6614,22 @@ def _kai_style_poster_build_base(merchant):
     rad = 34
 
     def rot_paste(layer_fn, box, angle):
-        layer = Image.new("RGBA", S, (0, 0, 0, 0))
-        layer_fn(layer, box)
+        # Draw decorations on a small crop instead of a full 1600x2420 layer.
+        pad = 80
+        x0 = max(0, int(box[0] - pad))
+        y0 = max(0, int(box[1] - pad))
+        x1 = min(W_, int(box[2] + pad) + 1)
+        y1 = min(H_, int(box[3] + pad) + 1)
+        layer = Image.new("RGBA", ((x1 - x0) * c.ss, (y1 - y0) * c.ss), (0, 0, 0, 0))
+        layer._kai_grad_origin = (x0 * c.ss, y0 * c.ss)
+        layer._kai_grad_full = S
+        shifted = (box[0] - x0, box[1] - y0, box[2] - x0, box[3] - y0)
+        layer_fn(layer, shifted)
         if angle:
-            cx, cy = (box[0] + box[2]) * c.ss / 2, (box[1] + box[3]) * c.ss / 2
+            cx = ((box[0] + box[2]) / 2 - x0) * c.ss
+            cy = ((box[1] + box[3]) / 2 - y0) * c.ss
             layer = layer.rotate(angle, resample=Image.BICUBIC, center=(cx, cy))
-        c.img.alpha_composite(layer)
+        c.img.alpha_composite(layer, (x0 * c.ss, y0 * c.ss))
 
     apps = [
         ("tiktok", 70, 72, 84, -12, False),
@@ -6648,31 +6701,21 @@ def _kai_style_poster_build_base(merchant):
 
 
 def _kai_get_poster_base(merchant, link=""):
-    """Return the cached static poster (supersampled RGBA). Memory first, then disk."""
+    """Load the static poster from disk, or build it and save a compact RGB PNG.
+    The supersampled image is not kept in memory after the caller finishes."""
     merchant = str(merchant or "")
     key = _kai_poster_base_key(merchant, link)
-    with _kai_poster_base_lock:
-        cached = _kai_poster_base_mem.get(key)
-        if cached is not None:
-            return cached
     path = _kai_poster_base_path(key)
     if os.path.isfile(path):
         try:
-            img = Image.open(path).convert("RGBA")
-            img.load()
+            with Image.open(path) as src:
+                img = src.convert("RGBA")
+                img.load()
             if img.size == (1600, 2420):
-                with _kai_poster_base_lock:
-                    _kai_poster_base_mem[key] = img
                 return img
         except Exception:
             logger.exception("[khqr_base] disk cache unreadable: %s", path)
     img = _kai_style_poster_build_base(merchant)
-    with _kai_poster_base_lock:
-        _kai_poster_base_mem[key] = img
-        if len(_kai_poster_base_mem) > 32:
-            # keep the newest entries only
-            for old in list(_kai_poster_base_mem)[:-16]:
-                _kai_poster_base_mem.pop(old, None)
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".tmp.%s.png" % os.getpid()
@@ -6683,7 +6726,29 @@ def _kai_get_poster_base(merchant, link=""):
     return img
 
 
+def _kai_release_render_memory():
+    """Drop temporary poster buffers and return freed pages to the OS."""
+    try:
+        import gc
+        gc.collect()
+    except Exception:
+        pass
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 def _kai_style_poster(qr_text, merchant, amount, currency="USD", note=None, badge=True):
+    with _kai_render_lock:
+        try:
+            return _kai_style_poster_locked(qr_text, merchant, amount, currency, note, badge)
+        finally:
+            _kai_release_render_memory()
+
+
+def _kai_style_poster_locked(qr_text, merchant, amount, currency="USD", note=None, badge=True):
     """Style 3: bold gradient poster with real bank / social app icons and a few
     3D hearts / play icons floating around a clean KHQR card."""
     amount_txt, currency = _kai_amount_parts(amount, currency)
@@ -8004,9 +8069,13 @@ def warm_fallback_card_cache():
             logger.info("[fallback_payway] cache warm skipped: %s", _fallback_payway_disabled_reason())
             return False
         merchant = _fallback_payway_merchant()
-        _kai_get_poster_base(merchant, link)
-        # Normal style-3 cards share a base keyed by merchant only.
-        _kai_get_poster_base(merchant, "")
+        with _kai_render_lock:
+            try:
+                _kai_get_poster_base(merchant, link)
+                # Normal style-3 cards share a base keyed by merchant only.
+                _kai_get_poster_base(merchant, "")
+            finally:
+                _kai_release_render_memory()
         logger.info("[fallback_payway] cache warm done merchant=%s", merchant)
         return True
     except Exception:
@@ -8015,7 +8084,8 @@ def warm_fallback_card_cache():
 
 
 def start_fallback_cache_warm():
-    threading.Thread(target=warm_fallback_card_cache, daemon=True, name="fallback-cache-warm").start()
+    """Do not warm in a background thread: overlapping builds exceeded Render memory."""
+    return None
 
 
 def _send_manual_qr_fallback(uid, amount, ref):
