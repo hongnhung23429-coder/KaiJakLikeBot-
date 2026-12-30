@@ -705,6 +705,7 @@ def _save(path, data):
                     os.remove(old_tmp)
             except Exception:
                 pass
+            return True
         except Exception as e:
             logger.error(f"Save {path}: {e}")
             # last resort: direct write (non-atomic) so data is not lost in RAM only
@@ -713,6 +714,7 @@ def _save(path, data):
                     json.dump(data, f, ensure_ascii=False, indent=2)
                     f.flush()
                 logger.warning(f"Save {path}: recovered via direct write after atomic failure")
+                return True
             except Exception as e2:
                 logger.error(f"Save {path} DIRECT also failed: {e2}")
                 try:
@@ -1851,6 +1853,7 @@ def _spawn_clone(name, cfg):
     # ★ កុំ inherit Order/Pay bot token ពី master — បើ inherit នឹង 409 + role ច្របូកច្របល់
     for _k in (
         "ORDER_BOT_TOKEN", "PAY_BOT_TOKEN", "ORDER_BOT_CHAT_ID", "PAY_BOT_CHAT_ID",
+        "ADMIN_PANEL_TOKEN",
         "WEBHOOK_URL", "INSTANCE_NAME", "BOT_DISPLAY_NAME", "BOT_WELCOME_MSG",
     ):
         env.pop(_k, None)
@@ -3507,6 +3510,17 @@ def _smm_api_refill_status(refill_id, pid=None):
         d = d[0]
     return d if isinstance(d, dict) else None
 
+import functools as _order_functools
+_order_finish_lock = threading.RLock()
+
+def _serialized_order_finish(fn):
+    @_order_functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        with _order_finish_lock:
+            return fn(*args, **kwargs)
+    return wrapped
+
+
 def _smm_sync_order(oid):
     """🔄 ត្រួតពិនិត្យ + Sync ស្ថានភាព Order មួយពី Supplier API ភ្លាមៗ (Live) —
     ប្រើទាំងដោយ Background Watcher (Poll ទៀងទាត់) និងដោយ User ខ្លួនឯងពេលចុច
@@ -3543,6 +3557,14 @@ def _smm_sync_order(oid):
     if res is None and not is_fox:
         res = _smm_api_status(api_oid, pid=_prov_pid_of_order(o))
     if not res or not isinstance(res, dict): return o.get("status")
+    return _smm_apply_sync_order(oid, o, res, cur)
+
+
+@_serialized_order_finish
+def _smm_apply_sync_order(oid, o, res, cur):
+    current = smm_orders.get(oid)
+    if current is not o or str(o.get("status") or "").lower() != cur:
+        return current.get("status") if isinstance(current, dict) else None
     st = str(res.get("status") or res.get("state") or "").strip().lower()
     # Map supplier success aliases → completed
     if st in ("completed", "success", "done", "delivered", "complete", "successful"):
@@ -3689,6 +3711,14 @@ def _smm_sync_refill(oid):
     if not rf_id: return "refilling"
     res = _smm_api_refill_status(rf_id, pid=_prov_pid_of_order(o))
     if not res: return "refilling"
+    return _smm_apply_sync_refill(oid, o, res)
+
+
+@_serialized_order_finish
+def _smm_apply_sync_refill(oid, o, res):
+    current = smm_orders.get(oid)
+    if current is not o or o.get("status") != "refilling":
+        return current.get("status") if isinstance(current, dict) else None
     st = str(res.get("status", "")).strip().lower()
     if st in ("completed", "success"):
         smm_orders[oid]["status"]  = "completed"
@@ -3978,6 +4008,8 @@ def _smm_recover_stuck():
         for oid in stuck:
             o = smm_orders.get(oid)
             if not o or o.get("refunded") or o.get("api_order_id"):
+                continue
+            if str(o.get("status") or "").lower() in ("completed", "success", "done", "delivered", "complete", "successful", "rejected", "canceled", "cancelled", "partial"):
                 continue
             changed = (not o.get("api_queued")) or str(o.get("status") or "").lower() not in ("pending", "queued")
             o["api_queued"] = True
@@ -11604,6 +11636,36 @@ def _prov_view(uid, pid):
     kb.add(InlineKeyboardButton("⬅️ ត្រឡប់", callback_data="smmapi:list", color="progress"))
     bot.send_message(uid, txt, parse_mode="HTML", reply_markup=kb)
 
+@bot.message_handler(commands=["panel"])
+def cmd_admin_orders_panel(message):
+    sender = getattr(message, "from_user", None)
+    if not sender or sender.id != ADMIN_ID or message.chat.id != ADMIN_ID:
+        return
+    secret = _ap_secret()
+    if not secret:
+        bot.send_message(
+            message.chat.id,
+            "⚠️ ផ្ទាំងមើល Order មិនទាន់បើកទេ។ សូមកំណត់ ADMIN_PANEL_TOKEN នៅក្នុង Render → Environment។",
+        )
+        return
+    base = (os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+    path = "/admin/orders?" + _ap_urlencode({"token": secret})
+    if not base:
+        bot.send_message(message.chat.id, "⚠️ រកមិនឃើញអាសយដ្ឋាន Website ទេ។ សូមប្រើ /admin/orders នៅលើ URL របស់ Bot។")
+        return
+    url = base + path
+    kb = InlineKeyboardMarkup()
+    kb.add(InlineKeyboardButton("📋 បើកមើល Order", url=url))
+    bot.send_message(
+        message.chat.id,
+        "🔐 <b>ផ្ទាំងមើល Order របស់ Admin</b>\nសូមកុំចែករំលែក Link នេះទៅអ្នកដទៃ។",
+        parse_mode="HTML",
+        reply_markup=kb,
+        disable_web_page_preview=True,
+        protect_content=True,
+    )
+
+
 @bot.message_handler(commands=["ver"])
 def cmd_ver(message):
     if message.chat.id != ADMIN_ID: return
@@ -11932,6 +11994,7 @@ def _process_manord_action(call, tb):
 
 
 
+@_serialized_order_finish
 def _finish_manual_order(uid, tb, step, text):
     """បញ្ចប់ Manual Order (វាយ Note រួច Complete)."""
     oid = step.get("oid")
@@ -11941,9 +12004,20 @@ def _finish_manual_order(uid, tb, step, text):
         tb.send_message(uid, "❌ Order រកមិនឃើញ", reply_markup=_tb_admin_kb(tb))
         waiting.pop(uid, None)
         return
+    st_now = str(o.get("status") or "").lower()
+    if st_now in ("completed", "success", "done", "delivered", "complete", "successful",
+                  "rejected", "canceled", "cancelled", "partial", "refunded"):
+        waiting.pop(uid, None)
+        tb.send_message(
+            uid,
+            f"⚠️ Order <code>{oid}</code> ត្រូវបានដំណើរការរួចហើយ (ស្ថានភាព: <b>{o.get('status')}</b>)",
+            parse_mode="HTML")
+        return
     note = text.strip()
     smm_orders[oid]["status"] = "completed"
     smm_orders[oid]["note"] = note
+    if smm_orders[oid].get("api_queued"):
+        smm_orders[oid]["api_queued"] = False
     _save(SMM_ORD_FILE, smm_orders)
     waiting.pop(uid, None)
 
@@ -12027,6 +12101,7 @@ def _finish_manual_order(uid, tb, step, text):
         logger.debug("[silent] %s", e)
 
 
+@_serialized_order_finish
 def _finish_manual_reject(uid, tb, step, text):
     """Admin វាយមូលហេតុ Reject → refund + ផ្ញើ User + confirm Admin."""
     oid = step.get("oid")
@@ -12131,6 +12206,7 @@ def _finish_manual_reject(uid, tb, step, text):
 
 
 @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("admreopen:"))
+@_serialized_order_finish
 def cb_admin_reopen_order(call):
     uid = call.from_user.id
     if uid != ADMIN_ID:
@@ -17448,6 +17524,716 @@ text-decoration:none;border-radius:12px;font-size:1.15rem;font-weight:700}}
 </body>
 </html>"""
     return Response(html, mimetype="text/html; charset=utf-8")
+
+# ═══════════════════════════════════════════════════════════
+#  PRIVATE ADMIN ORDERS PAGE (reuses smm_orders / SMM_ORD_FILE)
+# ═══════════════════════════════════════════════════════════
+import html as _ap_html
+import hmac as _ap_hmac
+from urllib.parse import quote as _ap_quote, urlencode as _ap_urlencode, urlsplit as _ap_urlsplit
+
+try:
+    from zoneinfo import ZoneInfo as _APZoneInfo
+    _AP_TZ = _APZoneInfo("Asia/Phnom_Penh")
+except Exception:
+    _AP_TZ = _KH_TZ
+
+_AP_COOKIE = "kaijak_admin_orders"
+_AP_MAX_AGE = 12 * 3600
+_AP_PAGE_SIZE = 50
+_AP_DONE = frozenset(("completed", "success", "done", "delivered", "complete", "successful"))
+_AP_CLOSED = frozenset(("rejected", "canceled", "cancelled", "partial", "refunded"))
+
+
+class _APLogFilter(logging.Filter):
+    def filter(self, record):
+        try:
+            msg = record.getMessage()
+            if "/admin" in msg and "token=" in msg:
+                record.msg = re.sub(r"(token=)[^&\s\"']*", r"\1[REDACTED]", msg)
+                record.args = ()
+        except Exception:
+            pass
+        return True
+
+
+logging.getLogger("werkzeug").addFilter(_APLogFilter())
+
+
+def _ap_secret():
+    if INSTANCE_NAME:
+        return ""   # the master panel is not inherited by clone bots
+    return (os.getenv("ADMIN_PANEL_TOKEN") or "").strip()
+
+
+def _ap_eq(a, b):
+    return _ap_hmac.compare_digest(
+        hashlib.sha256(str(a).encode("utf-8")).digest(),
+        hashlib.sha256(str(b).encode("utf-8")).digest(),
+    )
+
+
+def _ap_mac(secret, purpose):
+    return _ap_hmac.new(secret.encode("utf-8"), purpose.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _ap_csrf(secret):
+    return _ap_mac(secret, "kaijak-admin-csrf-v1")
+
+
+def _ap_cookie_ok(secret):
+    value = flask_request.cookies.get(_AP_COOKIE, "")
+    exp, sep, sig = value.partition(".")
+    if not sep or not exp.isdigit() or len(exp) > 12:
+        return False
+    if int(exp) <= int(time.time()):
+        return False
+    return _ap_eq(sig, _ap_mac(secret, "session:" + exp))
+
+
+def _ap_auth(secret, allow_query=True):
+    """Return the successful authentication method, or None."""
+    auth = flask_request.headers.get("Authorization", "")
+    if auth:
+        scheme, _, value = auth.partition(" ")
+        if scheme.lower() == "bearer" and value and _ap_eq(value.strip(), secret):
+            return "bearer"
+        return None
+    if "token" in flask_request.args:
+        if allow_query:
+            values = flask_request.args.getlist("token")
+            if len(values) == 1 and values[0] and _ap_eq(values[0], secret):
+                return "query"
+        return None
+    return "cookie" if _ap_cookie_ok(secret) else None
+
+
+def _ap_set_cookie(resp, secret):
+    exp = str(int(time.time()) + _AP_MAX_AGE)
+    secure = (
+        flask_request.is_secure
+        or flask_request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower() == "https"
+        or bool(os.getenv("RENDER") or os.getenv("RENDER_EXTERNAL_URL"))
+    )
+    resp.set_cookie(
+        _AP_COOKIE, exp + "." + _ap_mac(secret, "session:" + exp),
+        max_age=_AP_MAX_AGE, httponly=True, secure=secure,
+        samesite="Lax", path="/admin",
+    )
+    return resp
+
+
+@flask_app.after_request
+def _ap_headers(resp):
+    path = flask_request.path
+    if path == "/admin" or path.startswith("/admin/"):
+        resp.headers["Cache-Control"] = "no-store"
+        resp.headers["Referrer-Policy"] = "same-origin"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["X-Robots-Tag"] = "noindex, nofollow"
+        nonce = flask_request.environ.get("kaijak.ap_nonce", "")
+        script = (" 'nonce-" + nonce + "'") if nonce else " 'none'"
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'none'; style-src 'unsafe-inline'; "
+            f"script-src{script}; "
+            "form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+        )
+    return resp
+
+
+def _ap_e(v):
+    return _ap_html.escape("" if v is None else str(v), quote=True)
+
+
+def _ap_num(v, default=0.0):
+    try:
+        n = float(v or 0)
+        if n != n or n in (float("inf"), float("-inf")):
+            return default
+        return n
+    except (TypeError, ValueError):
+        return default
+
+
+def _ap_created(o):
+    raw = o.get("ts") or o.get("created") or o.get("time")
+    if raw in (None, ""):
+        return 0, ""
+    try:
+        if isinstance(raw, (int, float)) or re.fullmatch(r"\d+(\.\d+)?", str(raw).strip()):
+            n = float(raw)
+            if n > 100_000_000_000:
+                n /= 1000
+            dt = datetime.datetime.fromtimestamp(n, tz=_AP_TZ)
+        else:
+            dt = datetime.datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            dt = dt.astimezone(_AP_TZ)
+        return dt.timestamp(), dt.strftime("%Y-%m-%d %H:%M")
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 0, ""
+
+
+def _ap_group(o):
+    st = str(o.get("status") or "").strip().lower()
+    if st in _AP_DONE:
+        return "done"
+    if st in _AP_CLOSED:
+        return "closed"
+    return "pending"
+
+
+def _ap_can_complete(o):
+    return _ap_group(o) == "pending" and _ap_num(o.get("refunded")) <= 0
+
+
+def _ap_label(st):
+    s = str(st or "").strip().lower()
+    extra = {
+        "rejected": "❌ បានបដិសេធ",
+        "refunded": "❌ បានសងលុយ",
+        "in_progress": "⏳ កំពុងដំណើរការ",
+        "progress": "⏳ កំពុងដំណើរការ",
+    }
+    if s in extra:
+        return extra[s]
+    if s in _AP_DONE:
+        return _ORD_STATUS_LABELS["completed"]
+    return _ord_status_label(st)
+
+
+def _ap_view(oid, o, created=None):
+    uid = "" if o.get("uid") is None else str(o.get("uid"))
+    u = users_db.get(uid, {})
+    if not isinstance(u, dict):
+        u = {}
+    username = str(u.get("username") or o.get("username") or "").strip().lstrip("@")
+    ts, local = created if created is not None else _ap_created(o)
+    return {
+        "id": str(oid),
+        "telegram_id": uid,
+        "username": username,
+        "customer_name": str(u.get("name") or "").strip(),
+        "service": str(o.get("label") or o.get("slug") or ""),
+        "slug": str(o.get("slug") or ""),
+        "link": str(o.get("link") or ""),
+        "quantity": o.get("qty", 0),
+        "price": round(_ap_num(o.get("price")), 6),
+        "currency": "USD",
+        "status": str(o.get("status") or ""),
+        "status_label": _ap_label(o.get("status")),
+        "created_at": (
+            datetime.datetime.fromtimestamp(ts, tz=_AP_TZ).isoformat(timespec="seconds")
+            if ts else None
+        ),
+        "created_local": local,
+        "api_order_id": str(o.get("api_order_id") or ""),
+        "api_queued": bool(o.get("api_queued")),
+        "refunded": _ap_num(o.get("refunded")),
+        "can_complete": _ap_can_complete(o),
+    }
+
+
+def _ap_list(status):
+    rows = []
+    counts = {"pending": 0, "done": 0, "all": 0}
+    for idx, (oid, o) in enumerate(list(smm_orders.items())):
+        if not isinstance(o, dict):
+            continue
+        group = _ap_group(o)
+        counts["all"] += 1
+        if group in ("pending", "done"):
+            counts[group] += 1
+        if status == "all" or group == status:
+            created = _ap_created(o)
+            rows.append((created[0], idx, oid, o, created))
+    rows.sort(key=lambda r: (r[0], r[1]), reverse=True)
+    return rows, counts
+
+
+def _ap_filter():
+    s = (flask_request.args.get("status") or "pending").strip().lower()
+    if s == "completed":
+        s = "done"
+    return s if s in ("pending", "done", "all") else None
+
+
+def _ap_int_arg(name, default, minimum, maximum=None):
+    raw = flask_request.args.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        n = max(minimum, int(raw))
+    except (ValueError, TypeError):
+        return default
+    return min(n, maximum) if maximum is not None else n
+
+
+def _ap_json(data, code=200):
+    from flask import Response
+    return Response(json.dumps(data, ensure_ascii=False), status=code,
+                    content_type="application/json; charset=utf-8")
+
+
+def _ap_disabled():
+    return _ap_json({"error": "រកមិនឃើញ"}, 404)
+
+
+_AP_CSS = """
+*{box-sizing:border-box}
+body{margin:0;background:#fff7fa;color:#30232b;font-family:system-ui,-apple-system,"Segoe UI","Noto Sans Khmer","Kantumruy Pro",sans-serif;font-size:14px;line-height:1.75}
+header{background:#fff;border-bottom:1px solid #f8dce7;padding:18px 20px}
+.hd,.wrap{max-width:1320px;margin:auto}
+.hd{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.brand{display:flex;align-items:center;gap:12px}
+.logo{width:46px;height:46px;border-radius:14px;background:#17151c;color:#fff;display:grid;place-items:center;font-size:25px;font-weight:800;box-shadow:3px 3px 0 #ffe0ec}
+h1{font-size:21px;line-height:1.5;margin:0}
+.sub,.muted{color:#806b76;font-size:12px}
+.wrap{padding:22px 20px 40px}
+h2{font-size:24px;margin:0;line-height:1.5}
+.top{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:18px}
+.tabs{display:flex;gap:8px;margin:18px 0}
+.tabs a{padding:9px 18px;border-radius:12px;background:#fff;border:1px solid #f1d6e1;color:#6d5360;text-decoration:none;font-weight:600;white-space:nowrap}
+.tabs a.active{background:#d91663;border-color:#d91663;color:#fff}
+.count{display:inline-block;margin-left:5px;opacity:.9}
+.tablebox{background:#fff;border:1px solid #f3dce5;border-radius:16px;overflow:hidden;box-shadow:0 4px 18px rgba(160,40,90,.05)}
+table{width:100%;border-collapse:collapse;table-layout:fixed}
+th{text-align:left;background:#fff0f5;color:#8b3158;font-size:12px;font-weight:600;padding:12px 10px}
+td{padding:14px 10px;border-top:1px solid #f8e8ef;vertical-align:middle;overflow-wrap:anywhere}
+th:nth-child(1){width:8%}th:nth-child(2){width:15%}th:nth-child(3){width:24%}th:nth-child(4){width:8%}th:nth-child(5){width:8%}th:nth-child(6){width:12%}th:nth-child(7){width:13%}th:nth-child(8){width:12%}
+a{color:#c8125e}
+.link{display:block;font-size:12px;line-height:1.5;margin-top:4px;overflow-wrap:anywhere}
+.oid{font-weight:700}
+.badge{display:inline-block;border-radius:999px;padding:3px 9px;font-size:12px;line-height:1.7;background:#fff4d8;color:#8a5a00}
+.badge.done{background:#e3f7ed;color:#167344}
+.badge.closed{background:#f1edf0;color:#6e6269}
+button,.refresh{font:inherit;cursor:pointer;border:0;border-radius:10px;padding:8px 14px;font-weight:600;text-decoration:none;display:inline-block;text-align:center;line-height:1.6}
+.donebtn,.primary{background:#d91663;color:#fff}
+.donebtn:hover,.primary:hover{background:#bd0e53}
+.secondary{background:#fff;color:#7b5364;border:1px solid #efd5e0;font-size:12px}
+button:disabled{opacity:.55;cursor:wait}
+form{margin:0}
+.mlabel{display:none}
+.notice{padding:12px 16px;border-radius:12px;margin-bottom:16px;background:#e6f7ee;color:#17683f;border:1px solid #c8ecd7}
+.notice.warn{background:#fff3d9;color:#825500;border-color:#f5dfa9}
+.empty{padding:48px 16px;text-align:center;color:#806b76}
+.pager{display:flex;align-items:center;justify-content:center;gap:16px;margin-top:18px}
+.login{max-width:400px;margin:60px auto;background:#fff;padding:28px;border:1px solid #f3dce5;border-radius:18px}
+.login input{width:100%;padding:12px;border:1px solid #e8c9d6;border-radius:10px;font:inherit;margin:10px 0 16px}
+.login button{width:100%}
+.time{white-space:nowrap;font-size:12px}
+@media(max-width:900px){
+header{padding:12px 14px}.wrap{padding:16px 12px 30px}h1{font-size:18px}h2{font-size:21px}
+.logo{width:38px;height:38px;font-size:21px;border-radius:11px}
+.tabs a{flex:1;text-align:center;padding:9px 4px;font-size:13px;gap:0}
+.count{margin-left:2px}
+.tablebox{background:none;border:0;box-shadow:none;overflow:visible}
+table,tbody{display:block}thead{display:none}
+tr{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 12px;background:#fff;border:1px solid #f3dce5;border-radius:16px;padding:14px;margin-bottom:12px;box-shadow:0 3px 12px rgba(160,40,90,.04)}
+td{display:block;min-width:0;padding:0;border:0}
+.mlabel{display:block;color:#8b7480;font-size:11px;line-height:1.7}
+.c-id{grid-column:1 / span 1;grid-row:1;font-size:16px}.c-id .mlabel{display:inline;margin-right:5px}
+.c-status{grid-column:2 / span 2;grid-row:1;text-align:right}.c-status .mlabel{display:none}
+.c-user{grid-column:1 / -1;grid-row:2}.c-user div{display:inline;margin-left:6px}
+.c-service{grid-column:1 / -1;grid-row:3}
+.c-user{border-top:1px solid #f8e8ef;padding-top:9px}
+.c-user .uname::before{content:" · "}
+.c-time{grid-column:1 / span 2;align-self:center}
+.c-action{grid-column:3;align-self:center}
+.c-action form,.c-action button{width:100%}
+tr.emptyrow{display:block}
+.login{margin:30px auto 0;padding:22px}
+}
+"""
+
+
+def _ap_page(body, code=200):
+    from flask import Response
+    nonce = _secrets.token_urlsafe(16)
+    flask_request.environ["kaijak.ap_nonce"] = nonce
+    doc = (
+        '<!DOCTYPE html><html lang="km"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        '<meta name="robots" content="noindex,nofollow">'
+        f'<title>ការបញ្ជាទិញ · KaiJakLike</title><style>{_AP_CSS}</style></head><body>'
+        + body
+        + f'<script nonce="{nonce}">document.querySelectorAll("form[data-once]").forEach(function(f){{'
+        'f.addEventListener("submit",function(e){if(f.dataset.sent){e.preventDefault();return;}'
+        'f.dataset.sent="1";var b=f.querySelector("button");if(b){b.disabled=true;}});});'
+        'window.addEventListener("pageshow",function(){document.querySelectorAll("form[data-once]").forEach(function(f){'
+        'delete f.dataset.sent;var b=f.querySelector("button");if(b)b.disabled=false;});});<\/script>'
+        '</body></html>'
+    )
+    return Response(doc, status=code, content_type="text/html; charset=utf-8")
+
+
+def _ap_header(secret=None):
+    out = ""
+    if secret:
+        out = (
+            '<form method="post" action="/admin/orders/logout">'
+            f'<input type="hidden" name="csrf" value="{_ap_csrf(secret)}">'
+            '<button class="secondary" type="submit">ចាកចេញ</button></form>'
+        )
+    return (
+        '<header><div class="hd"><div class="brand"><div class="logo">K</div>'
+        '<div><h1>KaiJakLike</h1><div class="sub">ផ្ទាំងគ្រប់គ្រងសម្រាប់ Admin</div></div></div>'
+        + out + "</div></header>"
+    )
+
+
+def _ap_login_page(error="", code=401):
+    err = f'<div class="notice warn">{_ap_e(error)}</div>' if error else ""
+    return _ap_page(
+        _ap_header()
+        + '<main class="wrap"><div class="login"><h2>🔒 ចូលផ្ទាំង Admin</h2>'
+        '<p class="muted">សូមបញ្ចូលកូដសម្ងាត់ Admin ដើម្បីមើលការបញ្ជាទិញ។</p>'
+        + err
+        + '<form method="post" action="/admin/orders/login">'
+        '<label for="token">កូដសម្ងាត់</label>'
+        '<input id="token" name="token" type="password" autocomplete="current-password" required autofocus>'
+        '<button class="primary" type="submit">ចូល</button></form></div></main>',
+        code,
+    )
+
+
+def _ap_url(status, page=1, **extra):
+    q = {"status": status}
+    if page > 1:
+        q["page"] = str(page)
+    q.update({k: v for k, v in extra.items() if v not in (None, "")})
+    return "/admin/orders?" + _ap_urlencode(q)
+
+
+def _ap_qty(v):
+    try:
+        return f"{int(v):,}"
+    except (TypeError, ValueError, OverflowError):
+        return str(v if v is not None else "—")
+
+
+def _ap_price(v):
+    s = f"{_ap_num(v):,.4f}".rstrip("0")
+    if len(s.split(".")[1]) < 2:
+        s += "0" * (2 - len(s.split(".")[1]))
+    return "$" + s
+
+
+def _ap_link(link):
+    if not link:
+        return '<span class="muted">—</span>'
+    try:
+        p = _ap_urlsplit(link)
+        safe = p.scheme.lower() in ("http", "https") and bool(p.netloc)
+    except ValueError:
+        safe = False
+    if safe:
+        return f'<a class="link" href="{_ap_e(link)}" target="_blank" rel="noopener noreferrer">{_ap_e(link)}</a>'
+    return f'<span class="link">{_ap_e(link)}</span>'
+
+
+@flask_app.route("/admin/orders", methods=["GET"])
+def admin_orders_page():
+    from flask import redirect
+    secret = _ap_secret()
+    if not secret:
+        return _ap_disabled()
+    status = _ap_filter()
+    auth = _ap_auth(secret)
+    if not auth:
+        return _ap_login_page("⚠️ កូដសម្ងាត់មិនត្រឹមត្រូវ" if ("token" in flask_request.args or flask_request.headers.get("Authorization")) else "")
+    if status is None:
+        return _ap_page(_ap_header(secret) + '<main class="wrap">⚠️ តម្រងមិនត្រឹមត្រូវ</main>', 400)
+    page = _ap_int_arg("page", 1, 1)
+    if auth == "query" and flask_request.method == "GET":
+        resp = redirect(_ap_url(status, page), code=303)
+        return _ap_set_cookie(resp, secret)
+
+    rows, counts = _ap_list(status)
+    pages = max(1, (len(rows) + _AP_PAGE_SIZE - 1) // _AP_PAGE_SIZE)
+    page = min(page, pages)
+    start = (page - 1) * _AP_PAGE_SIZE
+    csrf = _ap_csrf(secret)
+    rid = flask_request.args.get("order", "")[:80]
+    messages = {
+        "done": (f"✅ Order #{_ap_e(rid)} បានបញ្ចប់ ហើយបានជូនដំណឹងអតិថិជន។", ""),
+        "already": (f"Order #{_ap_e(rid)} បានបញ្ចប់រួចហើយ។ មិនបានផ្ញើសារម្តងទៀតទេ។", "warn"),
+        "closed": (f"⚠️ Order #{_ap_e(rid)} ត្រូវបានបិទ ឬសងលុយរួចហើយ មិនអាចដាក់ Done បានទេ។", "warn"),
+        "notify_failed": (f"⚠️ Order #{_ap_e(rid)} បានបញ្ចប់ ប៉ុន្តែមិនអាចផ្ញើសារ Telegram ទៅអតិថិជនបានទេ។", "warn"),
+        "save_failed": ("⚠️ មិនអាចរក្សាទុកបានទេ។ សូមព្យាយាមម្តងទៀត។", "warn"),
+        "busy": ("⚠️ Order នេះកំពុងដំណើរការ។ សូមព្យាយាមម្តងទៀត។", "warn"),
+        "missing": ("⚠️ រកមិនឃើញ Order នេះទេ។", "warn"),
+    }
+    notice = ""
+    result = flask_request.args.get("result", "")
+    if result in messages:
+        msg, cls = messages[result]
+        notice = f'<div class="notice {cls}" role="status">{msg}</div>'
+
+    tabs = "".join(
+        f'<a href="{_ap_e(_ap_url(k))}" class="{"active" if k == status else ""}"'
+        + (' aria-current="page"' if k == status else "")
+        + f'>{label}<span class="count">({counts[k]:,})</span></a>'
+        for k, label in (("pending", "កំពុងរង់ចាំ"), ("done", "រួចរាល់"), ("all", "ទាំងអស់"))
+    )
+    body_rows = []
+    for _, _, oid, o, created in rows[start:start + _AP_PAGE_SIZE]:
+        v = _ap_view(oid, o, created)
+        group = _ap_group(o)
+        user = f'<span class="oid">{_ap_e(v["telegram_id"] or "—")}</span>'
+        if v["username"]:
+            user += f'<div>@{_ap_e(v["username"])}</div>'
+        else:
+            user += '<div class="muted">មិនមាន username</div>'
+        extra = ""
+        if v["api_queued"]:
+            extra = '<div class="muted">រង់ចាំផ្ញើទៅ Supplier</div>'
+        elif v["api_order_id"]:
+            extra = f'<div class="muted">API #{_ap_e(v["api_order_id"])}</div>'
+        else:
+            extra = '<div class="muted">ធ្វើដោយដៃ</div>'
+        if v["refunded"] > 0:
+            extra += f'<div class="muted">បានសង {_ap_price(v["refunded"])}</div>'
+        action = '<span class="muted">—</span>'
+        if v["can_complete"]:
+            action = (
+                f'<form method="post" action="/admin/orders/{_ap_e(_ap_quote(v["id"], safe=""))}/done" data-once>'
+                f'<input type="hidden" name="csrf" value="{csrf}">'
+                f'<input type="hidden" name="status" value="{status}">'
+                f'<input type="hidden" name="page" value="{page}">'
+                '<button class="donebtn" type="submit">✅ Done</button></form>'
+            )
+        body_rows.append(
+            "<tr>"
+            f'<td class="c-id"><span class="mlabel">Order</span><span class="oid">#{_ap_e(v["id"])}</span></td>'
+            f'<td class="c-user"><span class="mlabel">អតិថិជន</span>{user}</td>'
+            f'<td class="c-service"><span class="mlabel">សេវា និង Link</span><strong>{_ap_e(v["service"] or "—")}</strong>{_ap_link(v["link"])}{extra}</td>'
+            f'<td><span class="mlabel">ចំនួន</span>{_ap_e(_ap_qty(v["quantity"]))}</td>'
+            f'<td><span class="mlabel">តម្លៃ</span><strong>{_ap_price(v["price"])}</strong></td>'
+            f'<td class="c-status"><span class="badge {group}">{_ap_e(v["status_label"])}</span></td>'
+            f'<td class="c-time"><span class="mlabel">ពេលបញ្ជាទិញ (ម៉ោងកម្ពុជា)</span><span class="time">{_ap_e(v["created_local"] or "—")}</span></td>'
+            f'<td class="c-action">{action}</td>'
+            "</tr>"
+        )
+    if not body_rows:
+        body_rows.append('<tr class="emptyrow"><td colspan="8" class="empty">មិនមានការបញ្ជាទិញនៅទីនេះទេ។</td></tr>')
+    pager = ""
+    if pages > 1:
+        prev = f'<a class="refresh secondary" href="{_ap_e(_ap_url(status, page - 1))}">← មុន</a>' if page > 1 else ""
+        nxt = f'<a class="refresh secondary" href="{_ap_e(_ap_url(status, page + 1))}">បន្ទាប់ →</a>' if page < pages else ""
+        pager = f'<nav class="pager">{prev}<span>ទំព័រ {page} / {pages}</span>{nxt}</nav>'
+    return _ap_page(
+        _ap_header(secret)
+        + '<main class="wrap">' + notice
+        + '<div class="top"><div><h2>📋 ការបញ្ជាទិញ</h2>'
+        '<div class="sub">បង្ហាញថ្មីបំផុតមុន · ម៉ោងកម្ពុជា (UTC+7)</div></div>'
+        f'<a class="refresh secondary" href="{_ap_e(_ap_url(status, page))}">🔄 ផ្ទុកឡើងវិញ</a></div>'
+        f'<nav class="tabs" aria-label="តម្រង">{tabs}</nav>'
+        '<div class="tablebox"><table><thead><tr>'
+        '<th>Order</th><th>អតិថិជន</th><th>សេវា និង Link</th><th>ចំនួន</th>'
+        '<th>តម្លៃ</th><th>ស្ថានភាព</th><th>ពេលបញ្ជាទិញ</th><th>សកម្មភាព</th>'
+        '</tr></thead><tbody>' + "".join(body_rows) + "</tbody></table></div>"
+        + pager + "</main>"
+    )
+
+
+@flask_app.route("/admin/orders.json", methods=["GET"])
+def admin_orders_json():
+    secret = _ap_secret()
+    if not secret:
+        return _ap_disabled()
+    auth = _ap_auth(secret)
+    if not auth:
+        return _ap_json({"error": "សូមចូលជា Admin"}, 401)
+    status = _ap_filter()
+    if status is None:
+        return _ap_json({"error": "status ត្រូវជា pending, done ឬ all"}, 400)
+    rows, counts = _ap_list(status)
+    offset = _ap_int_arg("offset", 0, 0)
+    limit = _ap_int_arg("limit", _AP_PAGE_SIZE, 1, 200)
+    orders = [
+        _ap_view(oid, o, created)
+        for _, _, oid, o, created in rows[offset:offset + limit]
+    ]
+    end = offset + len(orders)
+    resp = _ap_json({
+        "status": status,
+        "timezone": "Asia/Phnom_Penh",
+        "total": len(rows),
+        "counts": counts,
+        "limit": limit,
+        "offset": offset,
+        "next_offset": end if end < len(rows) else None,
+        "csrf": _ap_csrf(secret),
+        "orders": orders,
+    })
+    if auth == "query":
+        _ap_set_cookie(resp, secret)
+    return resp
+
+
+def _ap_cross_origin():
+    origin = flask_request.headers.get("Origin")
+    if not origin:
+        return flask_request.headers.get("Sec-Fetch-Site", "") == "cross-site"
+    try:
+        p = _ap_urlsplit(origin)
+        return not p.netloc or p.netloc.lower() != flask_request.host.lower()
+    except ValueError:
+        return True
+
+
+def _ap_too_large():
+    return (flask_request.content_length or 0) > 16384
+
+
+def _ap_csrf_ok(secret):
+    if _ap_cross_origin():
+        return False
+    value = flask_request.form.get("csrf") or flask_request.headers.get("X-CSRF-Token") or ""
+    if not value and flask_request.is_json:
+        data = flask_request.get_json(silent=True)
+        if isinstance(data, dict):
+            value = data.get("csrf") or ""
+    return bool(value) and _ap_eq(value, _ap_csrf(secret))
+
+
+@flask_app.route("/admin/orders/login", methods=["POST"])
+def admin_orders_login():
+    from flask import redirect
+    secret = _ap_secret()
+    if not secret:
+        return _ap_disabled()
+    if _ap_too_large():
+        return _ap_json({"error": "សំណើធំពេក"}, 413)
+    if _ap_cross_origin():
+        return _ap_json({"error": "សំណើមិនត្រូវបានអនុញ្ញាត"}, 403)
+    token = flask_request.form.get("token", "")
+    if not token or not _ap_eq(token.strip(), secret):
+        return _ap_login_page("⚠️ កូដសម្ងាត់មិនត្រឹមត្រូវ", 401)
+    return _ap_set_cookie(redirect("/admin/orders?status=pending", code=303), secret)
+
+
+@flask_app.route("/admin/orders/logout", methods=["POST"])
+def admin_orders_logout():
+    from flask import redirect
+    secret = _ap_secret()
+    if not secret:
+        return _ap_disabled()
+    if _ap_too_large():
+        return _ap_json({"error": "សំណើធំពេក"}, 413)
+    if not _ap_cookie_ok(secret):
+        return _ap_json({"error": "សូមចូលជា Admin"}, 401)
+    if not _ap_csrf_ok(secret):
+        return _ap_json({"error": "សំណើមិនត្រូវបានអនុញ្ញាត"}, 403)
+    resp = redirect("/admin/orders", code=303)
+    resp.delete_cookie(_AP_COOKIE, path="/admin")
+    return resp
+
+
+def _ap_complete_order(oid):
+    """Complete one existing order once, then notify its customer."""
+    from contextlib import ExitStack
+    o = smm_orders.get(oid)
+    if not isinstance(o, dict):
+        return "missing"
+    with ExitStack() as stack:
+        # Queue submission/recovery takes _smm_queue_lock first.
+        if not o.get("api_order_id"):
+            if not _smm_queue_lock.acquire(timeout=10):
+                return "busy"
+            stack.callback(_smm_queue_lock.release)
+        if not _order_finish_lock.acquire(timeout=10):
+            return "busy"
+        stack.callback(_order_finish_lock.release)
+
+        o = smm_orders.get(oid)
+        if not isinstance(o, dict):
+            return "missing"
+        if _ap_group(o) == "done":
+            return "already"
+        if not _ap_can_complete(o):
+            return "closed"
+
+        fields = ("status", "remains", "complete_notified", "api_queued")
+        missing = object()
+        before = {k: o.get(k, missing) for k in fields}
+        o["status"] = "completed"
+        o["remains"] = 0
+        o["complete_notified"] = True
+        if o.get("api_queued"):
+            o["api_queued"] = False
+        if _save(SMM_ORD_FILE, smm_orders) is False:
+            for k, v in before.items():
+                if v is missing:
+                    o.pop(k, None)
+                else:
+                    o[k] = v
+            return "save_failed"
+
+        result = "done"
+        try:
+            parts = [
+                "✅ <b>Order បានដំណើរការហើយ!</b>",
+                "━━━━━━━━━━━━━━━━━━",
+                f"🆔 <code>{_ap_e(oid)}</code>",
+                f"📊 {_ap_e(o.get('label', '?'))}",
+                f"🔢 ចំនួន: <b>{_ap_e(_ap_qty(o.get('qty', 0)))}</b>",
+                "━━━━━━━━━━━━━━━━━━",
+                "🙏 អរគុណ!",
+            ]
+            sent = bot.send_message(int(o["uid"]), "\n".join(parts), parse_mode="HTML")
+            if sent is False:
+                result = "notify_failed"
+        except Exception as e:
+            result = "notify_failed"
+            logger.warning("[admin web] notify customer failed oid=%s: %s", oid, type(e).__name__)
+        try:
+            _edit_channel_order_status(oid, "ជោគជ័យ ✅")
+        except Exception as e:
+            logger.warning("[admin web] edit channel failed oid=%s: %s", oid, type(e).__name__)
+        return result
+
+
+@flask_app.route("/admin/orders/<oid>/done", methods=["POST"])
+def admin_orders_done(oid):
+    from flask import redirect
+    secret = _ap_secret()
+    if not secret:
+        return _ap_disabled()
+    if _ap_too_large():
+        return _ap_json({"error": "សំណើធំពេក"}, 413)
+    auth = _ap_auth(secret, allow_query=False)
+    if not auth:
+        return _ap_json({"error": "សូមចូលជា Admin"}, 401)
+    # A Bearer header is not sent automatically by browsers; cookies need CSRF.
+    if auth != "bearer" and not _ap_csrf_ok(secret):
+        return _ap_json({"error": "សំណើមិនត្រូវបានអនុញ្ញាត (CSRF)"}, 403)
+
+    result = _ap_complete_order(oid)
+    if flask_request.is_json or flask_request.accept_mimetypes.best == "application/json" or auth == "bearer":
+        o = smm_orders.get(oid)
+        code = {
+            "done": 200, "already": 200, "notify_failed": 200,
+            "closed": 409, "busy": 409, "missing": 404, "save_failed": 500,
+        }.get(result, 500)
+        return _ap_json({
+            "ok": result in ("done", "already", "notify_failed"),
+            "result": result,
+            "notified": result == "done",
+            "order": _ap_view(oid, o) if isinstance(o, dict) else None,
+        }, code)
+    status = flask_request.form.get("status", "pending")
+    if status not in ("pending", "done", "all"):
+        status = "pending"
+    try:
+        page = max(1, int(flask_request.form.get("page", "1")))
+    except ValueError:
+        page = 1
+    return redirect(_ap_url(status, page, result=result, order=oid), code=303)
+
 
 @flask_app.route("/webhook/camrapid", methods=["POST"])
 def camrapid_webhook():
