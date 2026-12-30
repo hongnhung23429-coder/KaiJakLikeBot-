@@ -8275,6 +8275,12 @@ def _send_deposit_qr(uid, amount, promo_code=None, label="💸 ដាក់ល�
             return
         _dep_qr_cooldown[_cd_key] = _now_ts
 
+    if method in PAY_METHOD_LABELS and not is_pay_method_enabled(method):
+        if _kai_payment_fallback(uid, amount, method, "payment method disabled by admin"):
+            return
+        bot.send_message(uid, "⚠️ វិធីទូទាត់នេះមិនទាន់អាចប្រើបានទេ។")
+        return
+
     if method == "aba":
         _send_deposit_qr_aba(uid, amount, promo_code_name=promo_code_name, bonus=bonus,
                               promo_bonus=promo_bonus, auto_bonus=auto_bonus)
@@ -9521,6 +9527,12 @@ def _process_deposit(uid, uid_str, amount, promo_code=None, method=None):
         if dalo_ok:     available.append(("dalo", "💳 ABA PayWay · Auto QR", "primary"))
         if khqrpay_ok:  available.append(("khqrpay", "💳 ABA PayWay · Auto QR", "primary"))
         if payway_ok:   available.append(("payway", "🏦 ABA PayWay Official · KHQR", "active"))
+        # No automatic provider is available: use the PayWay link card directly.
+        # The admin manual QR remains the secondary fallback inside _kai_payment_fallback.
+        if not available and _fallback_payway_link():
+            _pending_dep_choice.pop(uid, None)
+            if _kai_payment_fallback(uid, amount, "none", "all automatic payment methods disabled or unavailable"):
+                return
         try:
             if manual_qr_cfg.get("enabled") and (manual_qr_cfg.get("photo_id") or manual_qr_cfg.get("photo_path")):
                 available.append(("manual", "🖼 Manual QR · ផ្ញើភស្តុតាង", "progress"))
@@ -10202,9 +10214,10 @@ def deposit_amt_kb(uid=None, promo_code=None):
         "✏️ ចំនួនផ្សេង" if lang=="kh" else "✏️ Custom Amount",
         callback_data="dep:custom", color="progress")])
     if manual_qr_cfg.get("enabled") and manual_qr_cfg.get("photo_id"):
-        btns.append([InlineKeyboardButton(
-            "🧾 ដាក់លុយដោយដៃ (Manual)" if lang=="kh" else "🧾 Manual Deposit",
-            callback_data="dep:manual", color="active")])
+        if not (_fallback_payway_link() and not any(is_pay_method_enabled(m) for m in PAY_METHOD_LABELS)):
+            btns.append([InlineKeyboardButton(
+                "🧾 ដាក់លុយដោយដៃ (Manual)" if lang=="kh" else "🧾 Manual Deposit",
+                callback_data="dep:manual", color="active")])
     return InlineKeyboardMarkup(btns)
 
 def admin_bal_amt_kb(target, kind):
@@ -11514,7 +11527,18 @@ def cb_dep(call):
 
     # ── Manual Deposit (QR ថេរ + ភស្តុតាង) ──
     if val == "manual":
+        if _fallback_payway_link() and not any(is_pay_method_enabled(m) for m in PAY_METHOD_LABELS):
+            waiting.pop(uid, None)
+            bot.send_message(uid, "💸 " + ("ជ្រើស ចំនួន:" if lang == "kh" else "Choose Amount:"),
+                             reply_markup=deposit_amt_kb(uid))
+            return
         if not (manual_qr_cfg.get("enabled") and manual_qr_cfg.get("photo_id")):
+            if _fallback_payway_link():
+                waiting[uid] = {"step": "dep_custom_amt"}
+                bot.send_message(uid,
+                    "✏️ <b>វាយចំនួន (USD):</b>" if lang == "kh" else "✏️ <b>Enter amount (USD):</b>",
+                    parse_mode="HTML", reply_markup=cancel_kb())
+                return
             bot.send_message(uid, "❌ Manual Deposit មិនទាន់មានទេ។", reply_markup=main_kb(uid))
             return
         waiting[uid] = "await_manual_dep_amount"
@@ -11560,6 +11584,11 @@ def _process_mdep_action(call, tb):
         bonus = _auto_dep_bonus(amount)
         total = round(amount + bonus, 2)
         add_bal(target_uid, total)
+        if dep.get("fallback"):
+            try:
+                _ca_after_deposit(target_uid)
+            except Exception as _e:
+                logger.debug("[fallback] continue purchase: %s", _e)
         dep["status"] = "approved"; dep["approved_amount"] = total
         _save(MANUAL_DEP_FILE, manual_deps)
         tb.answer_callback_query(call.id, "✅ អនុម័តរួច")
@@ -14725,6 +14754,28 @@ def handle_msg(message):
     if (uid == ADMIN_ID and uid not in admin_user_mode) or uid in sub_admins:
         _is_master_admin = (uid == ADMIN_ID)  # gate for master-only features
 
+        # Allow admins to complete the normal deposit flow without switching views.
+        if isinstance(step, dict) and step.get("step") == "dep_custom_amt":
+            try:
+                amount = float(text.replace("$", "").replace(",", "").strip())
+                if not (0 < amount < float("inf")):
+                    raise ValueError
+            except ValueError:
+                bot.send_message(uid, "❌ ចំនួនខុស! ឧ: <code>3</code> ឬ <code>7.50</code>",
+                                 parse_mode="HTML", reply_markup=cancel_kb())
+                return
+            waiting.pop(uid, None)
+            _process_deposit(uid, uid_str, amount, None)
+            return
+        if text in ("💰 ដាក់ប្រាក់", "ដាក់ប្រាក់", "💰 Top Up", "Top Up", "💸 បញ្ចូលលុយ", "💸 · បញ្ចូលលុយ",
+                    "· បញ្ចូលលុយ", "បញ្ចូលលុយ", "💸 · ដាក់លុយ", "· ដាក់លុយ", "ដាក់លុយ",
+                    "💸 Top Up", "💸 · Top Up", "· Top Up"):
+            waiting.pop(uid, None)
+            bot.send_message(uid,
+                "💸 " + ("ជ្រើស ចំនួន:" if lang == "kh" else "Choose Amount:"),
+                reply_markup=deposit_amt_kb(uid))
+            return
+
         # Admin: ដាក់ API ID ថ្មីឲ្យ service (ពីប៊ូតុង svcfix)
         if isinstance(step, str) and step.startswith("svcfix_set:") and uid == ADMIN_ID:
             _slug = _svcfix_keys.get(step.split(":", 1)[1])
@@ -17035,6 +17086,11 @@ def handle_msg(message):
             bot.send_message(uid,
                 f"❌ Balance មិនគ្រប់!\n💳 ${bal(uid):.2f} | Need: ${price:.2f}",
                 parse_mode="HTML", reply_markup=main_kb(uid))
+            if _fallback_payway_link():
+                import math as _math
+                _short = _math.ceil(max(0.0, float(price) - float(bal(uid))) * 100 - 1e-7) / 100.0
+                if _short > 0 and not any(is_pay_method_enabled(_m) for _m in PAY_METHOD_LABELS):
+                    _process_deposit(uid, uid_str, _short, None)
             # ជូនដំណឹង Admin ថា User ចង់ Order ប៉ុន្តែលុយមិនគ្រប់ — ជា lead ល្អ
             # សម្រាប់ Admin ទាក់ទងទៅ User ដើម្បីលើកទឹកចិត្តឲ្យបញ្ចូលលុយ
             try: onotify(
@@ -17847,7 +17903,9 @@ def cmd_pay_debug(message):
             elif cam and is_pay_method_enabled("camrapid"):
                 _send_deposit_qr(uid, 0.10, method="camrapid")
             else:
-                bot.send_message(uid, "❌ គ្មាន method ណាមួយ ready — ប្រើ /paystatus")
+                if not (_fallback_payway_link() and _kai_payment_fallback(
+                        uid, 0.10, "none", "paytest: all payment methods disabled or unavailable")):
+                    bot.send_message(uid, "❌ គ្មាន method ណាមួយ ready — ប្រើ /paystatus")
         except Exception as e:
             logger.exception(f"[paytest] {e}")
             bot.send_message(uid, f"❌ paytest error:\n<code>{type(e).__name__}: {e}</code>", parse_mode="HTML")
