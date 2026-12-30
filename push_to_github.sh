@@ -15,6 +15,7 @@ if git ls-files | grep -qE '(^|/)smm_.*\.json$|\.env$'; then
 fi
 
 git add kaijaklike_bot.py README.md .gitignore render.yaml requirements.txt requirements-bot.txt
+[ -d assets ] && git add assets
 git status --short
 git commit -m "$MSG" || echo "ℹ️ គ្មានអ្វីត្រូវ commit"
 git pull --rebase origin main
