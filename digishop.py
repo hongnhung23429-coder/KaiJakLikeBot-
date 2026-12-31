@@ -184,6 +184,21 @@ class Shop:
                 return o
         return None
 
+    def default_cat(self):
+        """A single catch-all category so admins never have to think about categories."""
+        with self.lock:
+            for c in self.d["categories"]:
+                if c.get("active", True):
+                    return c["id"]
+            if self.d["categories"]:
+                return self.d["categories"][0]["id"]
+            self.d["seq"]["cat"] += 1
+            cid = self.d["seq"]["cat"]
+            self.d["categories"].append({"id": cid, "emoji": "📦", "name_kh": "ទូទៅ", "name_en": "General",
+                                         "sort": 0, "active": True})
+            self.save()
+            return cid
+
     def cats(self, all_=False):
         return sorted([c for c in self.d["categories"] if all_ or c.get("active", True)], key=lambda c: (c.get("sort", 0), c["id"]))
 
@@ -857,7 +872,7 @@ def adm_products_flat():
                 p["emoji"], p["name"], pl["name_kh"], pl["price"], shop.stock_count(pl["id"]), flag, oos),
                 "ds:a:pl:%d" % pl["id"]),
                 ("🗑️", "ds:a:delpl:%d" % pl["id"])])
-    rows.append([("➕ បន្ថែម ប្រភេទ/ផលិតផល/កញ្ចប់", "ds:a:cat2")])
+    rows.append([("➕ បន្ថែមផលិតផលថ្មី", "ds:a:addp2")])
     rows.append([("⬅️ Admin", "ds:a:home")])
     txt = "🏷️ <b>ផលិតផល និងតម្លៃ</b>\n\nចុចលើមួយណាដើម្បីកែតម្លៃ/ស្តុក៖"
     if not rows[:-2]:
@@ -886,7 +901,7 @@ def adm_cat(cid):
 def adm_prod(pid):
     p = shop.prod(pid)
     if not p:
-        return adm_cats()
+        return adm_products_flat()
     lines = ["%s <b>%s</b>" % (p["emoji"], _esc(p["name"])), ""]
     rows = []
     for pl in shop.plans(pid, True):
@@ -896,14 +911,14 @@ def adm_prod(pid):
     rows.append([("➕ បន្ថែមកញ្ចប់", "ds:a:addpl:%d" % pid)])
     rows.append([("🚫 បិទផលិតផល" if p.get("active", True) else "🟢 បើកផលិតផល", "ds:a:tp:%d" % pid)])
     rows.append([("🗑️ លុបផលិតផលនេះ", "ds:a:delp:%d" % pid)])
-    rows.append([("⬅️ ត្រឡប់", "ds:a:c:%d" % p["cat"])])
+    rows.append([("⬅️ ត្រឡប់", "ds:a:cat")])
     return "\n".join(lines), _kb(rows)
 
 
 def adm_del_prod_confirm(pid):
     p = shop.prod(pid)
     if not p:
-        return adm_cats()
+        return adm_products_flat()
     n = len(shop.plans(pid, True))
     txt = ("⚠️ <b>លុបផលិតផល %s</b>\n\nផលិតផលនេះមានកញ្ចប់ %d ហើយស្តុកដែលនៅសល់ទាំងអស់នឹងត្រូវលុបរួមផងដែរ។\n"
            "ប្រវត្តិការបញ្ជាទិញចាស់មិនរងផលប៉ះពាល់ទេ។\n\n<b>លុបមិនអាចត្រឡប់វិញបានទេ។ ប្រាកដទេ?</b>" % (_esc(p["name"]), n))
@@ -915,7 +930,7 @@ def adm_del_prod_confirm(pid):
 def adm_plan(plid):
     pl = shop.plan(plid)
     if not pl:
-        return adm_cats()
+        return adm_products_flat()
     p = shop.prod(pl["prod"]) or {}
     txt = ("%s <b>%s</b>\n💎 #%d %s / %s\n💵 %s\n🛡️ ធានា %d ថ្ងៃ\n📦 ស្តុកនៅសល់: %d\n📌 %s" % (
         p.get("emoji", ""), _esc(p.get("name", "")), pl["id"], _esc(pl["name_kh"]), _esc(pl.get("name_en")),
@@ -932,7 +947,7 @@ def adm_plan(plid):
 def adm_del_plan_confirm(plid):
     pl = shop.plan(plid)
     if not pl:
-        return adm_cats()
+        return adm_products_flat()
     txt = ("⚠️ <b>លុបកញ្ចប់ %s</b>\n\nស្តុកដែលនៅសល់ក្នុងកញ្ចប់នេះនឹងត្រូវលុបផងដែរ។\nប្រវត្តិការបញ្ជាទិញចាស់មិនរងផលប៉ះពាល់ទេ។\n\n"
            "<b>លុបមិនអាចត្រឡប់វិញបានទេ។ ប្រាកដទេ?</b>" % _esc(pl["name_kh"]))
     rows = [[("✅ បាទ/ចាស លុបចោល", "ds:a:delpl2:%d" % plid, "danger")],
@@ -1185,7 +1200,7 @@ def handle_text(message, uid, text):
                 _send(uid, "❌ ទម្រង់៖ <code>emoji | ឈ្មោះផលិតផល</code>")
                 return True
             shop.add("products", cat=st["cat"], emoji=p[0], name=p[1], sort=99)
-            _send(uid, *adm_cat(st["cat"]))
+            _send(uid, *adm_products_flat())
         elif a == "addpl":
             p = [x.strip() for x in text.split("|")]
             try:
@@ -1371,6 +1386,8 @@ def _admin_cb(call, uid, parts):
         STATE[uid] = {"a": "addc"}; _send(chat, "➕ <code>emoji | ឈ្មោះខ្មែរ | English</code>")
     elif sub == "addp":
         STATE[uid] = {"a": "addp", "cat": arg}; _send(chat, "➕ <code>emoji | ឈ្មោះផលិតផល</code>")
+    elif sub == "addp2":
+        STATE[uid] = {"a": "addp", "cat": shop.default_cat()}; _send(chat, "➕ ផលិតផលថ្មី៖\n<code>emoji | ឈ្មោះផលិតផល</code>")
     elif sub == "addpl":
         STATE[uid] = {"a": "addpl", "prod": arg}; _send(chat, "➕ <code>ឈ្មោះខ្មែរ | English | តម្លៃ USD | ថ្ងៃធានា</code>")
     elif sub == "price":
