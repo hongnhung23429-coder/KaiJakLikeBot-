@@ -640,13 +640,13 @@ def home(uid):
     lang = _lang(uid)
     if not shop.d["settings"].get("enabled", True) and not _adm(uid):
         return _t(uid, "🛍️ ហាង Premium Account បិទបណ្តោះអាសន្ន 🙏", "🛍️ Premium Account shop is temporarily closed 🙏"), None
-    prods = shop.prods(None)  # flat — every category, no cat screen
+    prods = [p for p in shop.prods(None) if shop.plans(p["id"])]  # hide products with no plans yet (nothing to buy)
     rows = []
     for p in prods:
         pls = shop.plans(p["id"])
         lo = min((x["price"] for x in pls), default=None)
         n = sum(shop.stock_count(pl["id"]) for pl in pls)
-        flag = "" if (not pls or n > 0) else (" ❌ " + _t(uid, "អស់ស្តុក", "Out of stock"))
+        flag = "" if n > 0 else (" ❌ " + _t(uid, "អស់ស្តុក", "Out of stock"))
         tail = (" · %s $%.2f" % (_t(uid, "ចាប់ពី", "From"), lo)) if lo is not None else ""
         rows.append([("%s %s%s%s" % (p["emoji"], p["name"], tail, flag), "ds:p:%d" % p["id"])])
     rows.append([("📋 " + _t(uid, "ប្រវត្តិ Premium", "Premium History"), "ds:my")])
@@ -862,10 +862,18 @@ def adm_home():
 
 
 def adm_products_flat():
-    """One flat list of every plan — tap to edit price/stock directly, no category digging."""
+    """One flat list of every plan — tap to edit price/stock directly, no category digging.
+    A product with no plans yet (e.g. created by mistake) still gets its own row here,
+    with its own 🗑️, since it would otherwise be invisible and undeletable."""
     rows = []
     for p in shop.prods(None, True):
-        for pl in shop.plans(p["id"], True):
+        pls = shop.plans(p["id"], True)
+        if not pls:
+            flag = "" if p.get("active", True) else " 🚫"
+            rows.append([("%s %s%s (0 កញ្ចប់)" % (p["emoji"], p["name"], flag), "ds:a:p:%d" % p["id"]),
+                         ("🗑️", "ds:a:delp:%d" % p["id"])])
+            continue
+        for pl in pls:
             flag = "" if pl.get("active", True) else " 🚫"
             oos = "" if shop.stock_count(pl["id"]) > 0 else " ❌"
             rows.append([("%s %s · %s · $%.2f · 📦%d%s%s" % (
