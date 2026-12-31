@@ -9758,6 +9758,7 @@ def main_kb(uid=None):
         kb.row(KeyboardButton("👤 · Account", emoji_id=e.get("👤") or None, color="active"),
                KeyboardButton("💸 · Top Up", emoji_id=e.get("💸") or e.get("💰"), color="progress"))
         kb.row(KeyboardButton("🛒 · Order", emoji_id=e.get("🛒"), color="active"))
+        kb.row(KeyboardButton("🛍️ · Buy Premium Account", emoji_id=e.get("🛍️") or None, color="active"))
         kb.row(KeyboardButton("📋 · History", emoji_id=e.get("📋"), color="active"),
                KeyboardButton("🔍 · Track", emoji_id=e.get("🔍"), color="active"))
         kb.row(KeyboardButton("💬 · Support", emoji_id=e.get("💬"), color="active"),
@@ -9768,6 +9769,7 @@ def main_kb(uid=None):
         kb.row(KeyboardButton("👤 · គណនី", emoji_id=e.get("👤") or None, color="active"),
                KeyboardButton("💸 · ដាក់លុយ", emoji_id=e.get("💸") or e.get("💰"), color="progress"))
         kb.row(KeyboardButton("🛒 · ហាងសេវា", emoji_id=e.get("🛒"), color="active"))
+        kb.row(KeyboardButton("🛍️ · ទិញ Premium Account", emoji_id=e.get("🛍️") or None, color="active"))
         kb.row(KeyboardButton("📋 · ប្រវត្តិ", emoji_id=e.get("📋"), color="active"),
                KeyboardButton("🔍 · តាមដាន", emoji_id=e.get("🔍"), color="active"))
         kb.row(KeyboardButton("💬 · ជំនួយ", emoji_id=e.get("💬"), color="active"),
@@ -9904,6 +9906,7 @@ def admin_kb():
     kb.row(KeyboardButton("🔍 រក Order ID", color="active"),
            KeyboardButton("👤 រក User ID", color="progress"))
     kb.row(KeyboardButton("💳 ដាក់លុយតាម ABA Code", color="active"))
+    kb.row(KeyboardButton("🛍️ · ហាង Premium", emoji_id=EMOJI_MAP.get("🛍️") or None, color="progress"))
     kb.row(KeyboardButton("👤 ប្តូរទៅ User", color="progress"))
     # populate stripped-text map so premium icons still match handlers
     try:
@@ -14154,6 +14157,11 @@ def _do_broadcast(admin_uid, message):
 def handle_photo(message):
     uid = message.chat.id
     step = waiting.get(uid)
+    try:
+        if _digishop is not None and _digishop.handle_photo(message):
+            return
+    except Exception as _e:
+        logger.exception(f"[digishop] photo hook failed: {_e}")
 
     # ── User (រួមទាំង Admin បើសាកល្បង) ផ្ញើភស្តុតាង ដាក់លុយដោយដៃ ──────
     if isinstance(step, dict) and step.get("step") == "await_manual_dep_proof":
@@ -14561,6 +14569,27 @@ def handle_msg(message):
     if uid != ADMIN_ID and uid not in sub_admins and not _is_channel_member(uid):
         bot.send_message(uid, _force_sub_gate_text(), parse_mode="HTML",
                          reply_markup=_force_sub_kb())
+        return
+
+    # ── Premium Account shop (separate from SMM) ──
+    # The admin-menu button uses the Khmer shop name; an admin in user mode
+    # who presses the same main-menu label sees the customer shop instead.
+    if uid == ADMIN_ID and uid not in admin_user_mode and _digishop is not None and text in _digishop.ADMIN_MENU_TEXTS:
+        try:
+            _digishop.STATE.pop(uid, None)
+            _ds_txt, _ds_kb = _digishop.adm_home(); bot.send_message(uid, _ds_txt, parse_mode="HTML", reply_markup=_ds_kb)
+            return
+        except Exception:
+            logger.exception("[digishop] admin menu failed")
+            return
+    try:
+        if _digishop is not None and _digishop.handle_text(message, uid, text):
+            return
+    except Exception as _e:
+        logger.exception(f"[digishop] text hook failed: {_e}")
+    if uid == ADMIN_ID and uid not in admin_user_mode and text in ("🛍️ Premium Account", "Premium Account"):
+        if _digishop is not None:
+            _ds_txt, _ds_kb = _digishop.adm_home(); bot.send_message(uid, _ds_txt, parse_mode="HTML", reply_markup=_ds_kb)
         return
 
     # ── Cancel ──
@@ -17285,10 +17314,14 @@ def handle_msg(message):
 
     if text in ("📦 ការបញ្ជា", "ការបញ្ជា", "📦 Orders", "Orders", "📋 ប្រវត្តិការបញ្ជាទិញ", "📋 · ប្រវត្តិការបញ្ជាទិញ", "· ប្រវត្តិការបញ្ជាទិញ", "ប្រវត្តិការបញ្ជាទិញ", "📋 · ប្រវត្តិ", "· ប្រវត្តិ", "📋 ប្រវត្តិ", "ប្រវត្តិ", "📋 Order History", "📋 · Order History", "· Order History", "Order History", "📋 · History", "· History", "📋 History", "History"):
         my_orders = {oid: o for oid, o in smm_orders.items() if o.get("uid") == uid_str}
-        if not my_orders:
+        _ds_hist = _digishop_history(uid)
+        if not my_orders and not _ds_hist:
             bot.send_message(uid,
                 "📦 <b>ការបញ្ជា</b>\n\n❌ គ្មាន Order ទេ!",
                 parse_mode="HTML", reply_markup=main_kb(uid)); return
+        if not my_orders:
+            bot.send_message(uid, _ds_hist[0].lstrip(), parse_mode="HTML",
+                             reply_markup=_digishop_history_kb(uid, _ds_hist[1])); return
         lines = ["📦 <b>ការបញ្ជា SMM</b>\n━━━━━━━━━━━━━━━━━━"]
         for oid, o in sorted(my_orders.items(), key=lambda x: x[1].get("ts",0), reverse=True)[:10]:
             st = str(o.get("status") or "")
@@ -17298,20 +17331,26 @@ def handle_msg(message):
                 if rsn:
                     line += "\n   📝 " + rsn[:80]
             lines.append(line)
+        if _ds_hist:
+            lines.append(_ds_hist[0])
         bot.send_message(
             uid,
             "\n".join(lines),
             parse_mode="HTML",
-            reply_markup=_user_orders_inline_kb(uid_str),
+            reply_markup=_digishop_history_kb(uid, _ds_hist[1] if _ds_hist else [], _user_orders_inline_kb(uid_str)),
         )
         return
 
     if text in ("📋 ប្រវត្តិ", "📋 History"):
         my_orders = {oid: o for oid, o in smm_orders.items() if o.get("uid") == uid_str}
-        if not my_orders:
+        _ds_hist = _digishop_history(uid)
+        if not my_orders and not _ds_hist:
             bot.send_message(uid,
                 "📋 <b>ប្រវត្តិ</b>\n\n❌ គ្មាន Order ទេ!",
                 parse_mode="HTML", reply_markup=main_kb(uid)); return
+        if not my_orders:
+            bot.send_message(uid, _ds_hist[0].lstrip(), parse_mode="HTML",
+                             reply_markup=_digishop_history_kb(uid, _ds_hist[1])); return
         lines = ["📋 <b>ប្រវត្តិ</b>\n━━━━━━━━━━━━━━━━━━"]
         for oid, o in sorted(my_orders.items(), key=lambda x: x[1].get("ts",0), reverse=True)[:15]:
             try:
@@ -17327,9 +17366,9 @@ def handle_msg(message):
             lines.append(line)
         bot.send_message(
             uid,
-            "\n".join(lines)[:4000],
+            ("\n".join(lines) + ("\n" + _ds_hist[0] if _ds_hist else ""))[:4000],
             parse_mode="HTML",
-            reply_markup=_user_orders_inline_kb(uid_str),
+            reply_markup=_digishop_history_kb(uid, _ds_hist[1] if _ds_hist else [], _user_orders_inline_kb(uid_str)),
         )
         return
 
@@ -18951,6 +18990,35 @@ def cb_user_order_detail(call):
 # ═══════════════════════════════════════════════════════════
 #  MAIN
 # ═══════════════════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════
+#  PREMIUM ACCOUNT SHOP (digishop.py) — separate from SMM services
+# ═══════════════════════════════════════════════════════════
+_digishop = None
+try:
+    import digishop as _digishop
+    _digishop.setup(sys.modules[__name__])
+except Exception as _ds_e:
+    _digishop = None
+    logger.error(f"[digishop] disabled: {_ds_e}")
+
+def _digishop_history(uid):
+    try:
+        return _digishop.history_block(uid) if _digishop is not None else None
+    except Exception as _e:
+        logger.warning(f"[digishop] history failed: {_e}")
+        return None
+
+def _digishop_history_kb(uid, rows, base=None):
+    if not rows:
+        return base
+    kb = base if base is not None else InlineKeyboardMarkup()
+    try:
+        for r in rows:
+            kb.row(*[InlineKeyboardButton(_digishop._btn_label(t_), callback_data=cb, color="active") for t_, cb in r])
+    except Exception as _e:
+        logger.debug(f"[silent] {_e}")
+    return kb
+
 if __name__ == "__main__":
     logger.info(f"🚀 Kaijaklike Bot [{INSTANCE_NAME or 'MASTER'}] កំពុងចាប់ផ្ដើម...")
     logger.info(f"🔑 Control Key: {CONTROL_KEY}  ← ដូរនៅ CONTROL_KEY!")
