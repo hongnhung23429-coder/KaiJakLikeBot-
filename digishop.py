@@ -208,7 +208,7 @@ class Shop:
         return int(round(float(usd) * self.rate() / 100.0)) * 100
 
     def price_txt(self, usd):
-        return "$%.2f ≈ ៛%s" % (float(usd), format(self.khr(usd), ","))
+        return "$%.2f" % float(usd)
 
     def user_orders(self, uid, limit=10):
         return sorted([o for o in self.d["orders"] if str(o["uid"]) == str(uid)], key=lambda o: o["id"], reverse=True)[:limit]
@@ -597,20 +597,28 @@ def _khqr_path():
 
 # ───────── user screens ─────────
 def home(uid):
+    """Show every active product directly — no category step."""
     lang = _lang(uid)
-    cats = shop.cats()
-    rows = [[("%s %s" % (c["emoji"], c["name_en"] if lang == "en" else c["name_kh"]), "ds:c:%d" % c["id"])] for c in cats]
+    if not shop.d["settings"].get("enabled", True) and not _adm(uid):
+        return _t(uid, "🛍️ ហាង Premium Account បិទបណ្តោះអាសន្ន 🙏", "🛍️ Premium Account shop is temporarily closed 🙏"), None
+    prods = shop.prods(None)  # flat — every category, no cat screen
+    rows = []
+    for p in prods:
+        pls = shop.plans(p["id"])
+        lo = min((x["price"] for x in pls), default=None)
+        n = sum(shop.stock_count(pl["id"]) for pl in pls)
+        flag = "" if (not pls or n > 0) else (" ❌ " + _t(uid, "អស់ស្តុក", "Out of stock"))
+        tail = (" · %s $%.2f" % (_t(uid, "ចាប់ពី", "From"), lo)) if lo is not None else ""
+        rows.append([("%s %s%s%s" % (p["emoji"], p["name"], tail, flag), "ds:p:%d" % p["id"])])
     rows.append([("📋 " + _t(uid, "ប្រវត្តិ Premium", "Premium History"), "ds:my")])
     txt = _t(uid,
              "🛍️ <b>Premium Account</b>\n━━━━━━━━━━━━━━━━━━\n"
              "🎬 Netflix · ✂️ CapCut Pro · ▶️ YouTube Premium\n🎨 Canva Pro · 💚 Spotify · 🤖 ChatGPT Plus\n\n"
-             "👛 បង់ដោយ Balance របស់អ្នក ឬ KHQR\n⚡ ទទួលគណនីភ្លាមៗ · 🛡️ មានការធានា\n\n👇 ជ្រើសរើសប្រភេទ៖",
+             "👛 បង់ដោយ Balance របស់អ្នក ឬ KHQR\n⚡ ទទួលគណនីភ្លាមៗ · 🛡️ មានការធានា\n\n👇 ជ្រើសរើសផលិតផល៖",
              "🛍️ <b>Premium Account</b>\n━━━━━━━━━━━━━━━━━━\n"
              "🎬 Netflix · ✂️ CapCut Pro · ▶️ YouTube Premium\n🎨 Canva Pro · 💚 Spotify · 🤖 ChatGPT Plus\n\n"
-             "👛 Pay with your Balance or KHQR\n⚡ Instant delivery · 🛡️ Warranty\n\n👇 Choose a category:")
-    if not shop.d["settings"].get("enabled", True) and not _adm(uid):
-        return _t(uid, "🛍️ ហាង Premium Account បិទបណ្តោះអាសន្ន 🙏", "🛍️ Premium Account shop is temporarily closed 🙏"), None
-    if not cats:
+             "👛 Pay with your Balance or KHQR\n⚡ Instant delivery · 🛡️ Warranty\n\n👇 Choose a product:")
+    if not prods:
         txt += _t(uid, "\n😢 មិនទាន់មានផលិតផលទេ", "\n😢 No products yet")
     return txt, _kb(rows)
 
@@ -640,11 +648,11 @@ def prod_screen(uid, pid):
     rows = []
     for pl in shop.plans(pid):
         n = shop.stock_count(pl["id"])
-        st = ("✅ " + _t(uid, "មាន %d" % n, "%d in stock" % n)) if n else ("📨 " + _t(uid, "ផ្ញើដោយ Admin", "by admin"))
+        st = ("✅ " + _t(uid, "មាន %d" % n, "%d in stock" % n)) if n else ("❌ " + _t(uid, "អស់ស្តុក", "Out of stock"))
         lines.append("💎 %s\n     💵 %s · %s" % (_esc(_pl_name(pl, lang)), shop.price_txt(pl["price"]), st))
         rows.append([("💎 %s · $%.2f" % (_pl_name(pl, lang), pl["price"]), "ds:pl:%d" % pl["id"])])
     lines += ["", _t(uid, "👇 ចុចកញ្ចប់ដែលចង់ទិញ", "👇 Tap a plan")]
-    rows.append([("⬅️ " + _t(uid, "ត្រឡប់", "Back"), "ds:c:%d" % p["cat"])])
+    rows.append([("⬅️ " + _t(uid, "ត្រឡប់", "Back"), "ds:home")])
     return "\n".join(lines), _kb(rows)
 
 
@@ -656,7 +664,7 @@ def plan_screen(uid, plid):
         return home(uid)
     n = shop.stock_count(plid)
     b = K.bal(uid)
-    st = _t(uid, "✅ មានក្នុងស្តុក %d" % n, "✅ %d in stock" % n) if n else _t(uid, "📨 ផ្ញើដោយ Admin បន្ទាប់ពីបង់ប្រាក់", "📨 Sent by admin after payment")
+    st = _t(uid, "✅ មានក្នុងស្តុក %d" % n, "✅ %d in stock" % n) if n else _t(uid, "❌ អស់ស្តុក (Admin នឹងផ្ញើក្រោយបង់ប្រាក់)", "❌ Out of stock (admin will deliver after payment)")
     war = ("\n🛡️ " + _t(uid, "ធានា %d ថ្ងៃ" % pl["warranty_days"], "Warranty %d days" % pl["warranty_days"])) if pl.get("warranty_days") else ""
     txt = ("%s <b>%s</b>\n💎 %s\n\n💵 %s: <b>%s</b>\n👛 %s: <b>$%.2f</b>\n%s%s" % (
         p["emoji"], _esc(p["name"]), _esc(_pl_name(pl, lang)), _t(uid, "តម្លៃ", "Price"), shop.price_txt(pl["price"]),
@@ -774,11 +782,11 @@ def _send_khqr(uid, plid):
     if not pl or not p:
         return
     cap = _t(uid,
-             "🏦 <b>បង់ប្រាក់ Premium Account</b>\n🎁 %s · %s\n💵 ត្រូវបង់: <b>៛%s</b> ($%.2f)\n\n"
-             "1️⃣ ស្កេន QR ខាងលើ\n2️⃣ បង់ចំនួន <b>៛%s</b>\n3️⃣ ផ្ញើ <b>Screenshot ភស្តុតាង</b> មកទីនេះ\n\n⏳ Admin ពិនិត្យ ហើយផ្ញើគណនីឱ្យអ្នក",
-             "🏦 <b>Pay for Premium Account</b>\n🎁 %s · %s\n💵 Amount: <b>៛%s</b> ($%.2f)\n\n"
-             "1️⃣ Scan the QR above\n2️⃣ Pay <b>៛%s</b>\n3️⃣ Send the <b>payment screenshot</b> here\n\n⏳ Admin checks and delivers your account") % (
-        _esc(p["name"]), _esc(_pl_name(pl, lang)), format(shop.khr(pl["price"]), ","), pl["price"], format(shop.khr(pl["price"]), ","))
+             "🏦 <b>បង់ប្រាក់ Premium Account</b>\n🎁 %s · %s\n💵 ត្រូវបង់: <b>$%.2f</b>\n\n"
+             "1️⃣ ស្កេន QR ខាងលើ\n2️⃣ បង់ចំនួន <b>$%.2f</b>\n3️⃣ ផ្ញើ <b>Screenshot ភស្តុតាង</b> មកទីនេះ\n\n⏳ Admin ពិនិត្យ ហើយផ្ញើគណនីឱ្យអ្នក",
+             "🏦 <b>Pay for Premium Account</b>\n🎁 %s · %s\n💵 Amount: <b>$%.2f</b>\n\n"
+             "1️⃣ Scan the QR above\n2️⃣ Pay <b>$%.2f</b>\n3️⃣ Send the <b>payment screenshot</b> here\n\n⏳ Admin checks and delivers your account") % (
+        _esc(p["name"]), _esc(_pl_name(pl, lang)), pl["price"], pl["price"])
     STATE[uid] = {"a": "proof", "plan": plid}
     kb = _kb([[("🚫 " + _t(uid, "បោះបង់", "Cancel"), "ds:pl:%d" % plid, "danger")]])
     path = _khqr_path()
@@ -810,16 +818,33 @@ def adm_home():
     rows = [[("🔎 រង់ចាំពិនិត្យ (%d)" % s["review"], "ds:a:pend"), ("🧑‍💻 រង់ចាំផ្ញើ (%d)" % s["manual"], "ds:a:man")],
             [("🏷️ ផលិតផល និងតម្លៃ", "ds:a:cat"), ("📦 ស្តុក", "ds:a:stock")],
             [("🛡️ សំណើធានា (%d)" % s["warranty"], "ds:a:war"),
-             ("🔴 បិទហាង" if shop.d["settings"].get("enabled", True) else "🟢 បើកហាង", "ds:a:toggle")],
-            [("💱 អត្រា $1 = ៛%s" % format(shop.rate(), ","), "ds:a:rate")]]
+             ("🔴 បិទហាង" if shop.d["settings"].get("enabled", True) else "🟢 បើកហាង", "ds:a:toggle")]]
+    return txt, _kb(rows)
+
+
+def adm_products_flat():
+    """One flat list of every plan — tap to edit price/stock directly, no category digging."""
+    rows = []
+    for p in shop.prods(None, True):
+        for pl in shop.plans(p["id"], True):
+            flag = "" if pl.get("active", True) else " 🚫"
+            oos = "" if shop.stock_count(pl["id"]) > 0 else " ❌"
+            rows.append([("%s %s · %s · $%.2f · 📦%d%s%s" % (
+                p["emoji"], p["name"], pl["name_kh"], pl["price"], shop.stock_count(pl["id"]), flag, oos),
+                "ds:a:pl:%d" % pl["id"])])
+    rows.append([("➕ បន្ថែម ប្រភេទ/ផលិតផល/កញ្ចប់", "ds:a:cat2")])
+    rows.append([("⬅️ Admin", "ds:a:home")])
+    txt = "🏷️ <b>ផលិតផល និងតម្លៃ</b>\n\nចុចលើមួយណាដើម្បីកែតម្លៃ/ស្តុក៖"
+    if not rows[:-2]:
+        txt += "\n\n😢 មិនទាន់មានផលិតផលទេ — ចុច \"➕ បន្ថែម\" ខាងក្រោម"
     return txt, _kb(rows)
 
 
 def adm_cats():
     rows = [[("%s %s%s" % (c["emoji"], c["name_kh"], "" if c.get("active", True) else " 🚫"), "ds:a:c:%d" % c["id"])] for c in shop.cats(True)]
     rows.append([("➕ បន្ថែមប្រភេទ", "ds:a:addc")])
-    rows.append([("⬅️ Admin", "ds:a:home")])
-    return "🏷️ <b>ផលិតផល និងតម្លៃ</b>\n\nជ្រើសរើសប្រភេទ៖", _kb(rows)
+    rows.append([("⬅️ ត្រឡប់", "ds:a:cat")])
+    return "🏷️ <b>រចនាសម្ព័ន្ធ ប្រភេទ/ផលិតផល</b>\n\nជ្រើសរើសប្រភេទ៖", _kb(rows)
 
 
 def adm_cat(cid):
@@ -829,7 +854,7 @@ def adm_cat(cid):
     rows = [[("%s %s%s" % (p["emoji"], p["name"], "" if p.get("active", True) else " 🚫"), "ds:a:p:%d" % p["id"])] for p in shop.prods(cid, True)]
     rows.append([("➕ បន្ថែមផលិតផល", "ds:a:addp:%d" % cid)])
     rows.append([("🚫 បិទប្រភេទ" if c.get("active", True) else "🟢 បើកប្រភេទ", "ds:a:tc:%d" % cid)])
-    rows.append([("⬅️ ត្រឡប់", "ds:a:cat")])
+    rows.append([("⬅️ ត្រឡប់", "ds:a:cat2")])
     return "%s <b>%s</b>" % (c["emoji"], _esc(c["name_kh"])), _kb(rows)
 
 
@@ -1262,6 +1287,8 @@ def _admin_cb(call, uid, parts):
     elif sub == "stock":
         _edit(call, *adm_stock())
     elif sub == "cat":
+        _edit(call, *adm_products_flat())
+    elif sub == "cat2":
         _edit(call, *adm_cats())
     elif sub == "c":
         _edit(call, *adm_cat(arg))
