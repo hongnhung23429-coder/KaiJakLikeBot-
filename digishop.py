@@ -1203,17 +1203,26 @@ def handle_text(message, uid, text):
             _send(uid, *adm_cats())
         elif a == "addp":
             p = [x.strip() for x in text.split("|")]
-            if len(p) < 2:
+            if len(p) < 3:
                 STATE[uid] = st
-                _send(uid, "❌ ទម្រង់៖ <code>emoji | ឈ្មោះផលិតផល</code>")
+                _send(uid, "❌ ទម្រង់៖ <code>emoji | ឈ្មោះ | តម្លៃ USD | ថ្ងៃធានា</code>")
+                return True
+            try:
+                price = round(float(p[2].replace("$", "").strip()), 2)
+                wd = int(p[3]) if len(p) > 3 and p[3].strip().isdigit() else 0
+            except Exception:
+                STATE[uid] = st
+                _send(uid, "❌ តម្លៃមិនត្រឹមត្រូវ។ ទម្រង់៖ <code>emoji | ឈ្មោះ | តម្លៃ USD | ថ្ងៃធានា</code>")
                 return True
             dup = next((x for x in shop.prods(None, True) if x["name"].strip().lower() == p[1].strip().lower()), None)
             if dup:
-                _send(uid, "⚠️ ផលិតផល <b>%s</b> មានរួចហើយ (#%d)។ សូមទៅកែ/បន្ថែមកញ្ចប់លើវាជំនួសវិញ ដើម្បីកុំឲ្យស្ទួន។" % (_esc(dup["name"]), dup["id"]),
+                _send(uid, "⚠️ ផលិតផល <b>%s</b> មានរួចហើយ (#%d)។ សូមទៅកែវាជំនួសវិញ ដើម្បីកុំឲ្យស្ទួន។" % (_esc(dup["name"]), dup["id"]),
                       _kb([[("👉 " + _esc(dup["name"]), "ds:a:p:%d" % dup["id"])],
                            [("➕ បង្កើតថ្មីទៀត (ស្ទួនចេតនា)", "ds:a:addp:%d" % st["cat"])]]))
                 return True
-            shop.add("products", cat=st["cat"], emoji=p[0], name=p[1], sort=99)
+            # one step: product + its single sellable plan together — admin never deals with "plan" separately
+            pid = shop.add("products", cat=st["cat"], emoji=p[0], name=p[1], sort=99)
+            shop.add("plans", prod=pid, name_kh=p[1], name_en=p[1], price=price, warranty_days=wd, sort=99)
             _send(uid, *adm_products_flat())
         elif a == "addpl":
             p = [x.strip() for x in text.split("|")]
@@ -1399,9 +1408,11 @@ def _admin_cb(call, uid, parts):
     elif sub == "addc":
         STATE[uid] = {"a": "addc"}; _send(chat, "➕ <code>emoji | ឈ្មោះខ្មែរ | English</code>")
     elif sub == "addp":
-        STATE[uid] = {"a": "addp", "cat": arg}; _send(chat, "➕ <code>emoji | ឈ្មោះផលិតផល</code>")
+        STATE[uid] = {"a": "addp", "cat": arg}
+        _send(chat, "➕ ផលិតផលថ្មី៖\n<code>emoji | ឈ្មោះ | តម្លៃ USD | ថ្ងៃធានា</code>\n(ថ្ងៃធានា ទុកទទេ ឬដាក់ 0 បើគ្មាន)")
     elif sub == "addp2":
-        STATE[uid] = {"a": "addp", "cat": shop.default_cat()}; _send(chat, "➕ ផលិតផលថ្មី៖\n<code>emoji | ឈ្មោះផលិតផល</code>")
+        STATE[uid] = {"a": "addp", "cat": shop.default_cat()}
+        _send(chat, "➕ ផលិតផលថ្មី៖\n<code>emoji | ឈ្មោះ | តម្លៃ USD | ថ្ងៃធានា</code>\n(ថ្ងៃធានា ទុកទទេ ឬដាក់ 0 បើគ្មាន)")
     elif sub == "addpl":
         STATE[uid] = {"a": "addpl", "prod": arg}; _send(chat, "➕ <code>ឈ្មោះខ្មែរ | English | តម្លៃ USD | ថ្ងៃធានា</code>")
     elif sub == "price":
