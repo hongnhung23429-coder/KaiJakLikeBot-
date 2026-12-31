@@ -10180,6 +10180,22 @@ def _ikb_premium(label, **kwargs):
         return InlineKeyboardButton(label, emoji_id=eid, **kwargs)
     return InlineKeyboardButton(label, **kwargs)
 
+def smm_all_products_kb():
+    """Show all products directly — no category step."""
+    btns = []
+    for slug, s in smm_services.items():
+        if not s.get("label"): continue
+        label = s.get("label", slug)
+        # Mark out of stock
+        stock = s.get("stock")
+        if stock is not None and int(stock) <= 0:
+            label = f"❌ {label} (អស់)"
+        elif not _leading_emoji(label):
+            label = f"⚡ {label}"
+        btns.append([_ikb_premium(label, callback_data=f"smmsvc:{slug}", color="active")])
+    btns.append([_ikb_premium("🔙 Back", callback_data="back:main", color="inactive")])
+    return InlineKeyboardMarkup(btns)
+
 def smm_cat_kb():
     PLATFORM_ICONS = {
         "tiktok khmer": "🇰🇭",
@@ -11453,12 +11469,12 @@ def cb_back(call):
         _show_welcome(uid)
     elif dest == "smmcats":
         try:
-            bot.edit_message_text("📊 <b>SMM Services</b>\n━━━━━━━━━━━━━━━━━━\nជ្រើស Platform:",
+            bot.edit_message_text("⚡ <b>Premium Services</b>\n━━━━━━━━━━━━━━━━━━\nជ្រើស Service:",
                                   chat_id=uid, message_id=call.message.message_id,
-                                  parse_mode="HTML", reply_markup=smm_cat_kb())
+                                  parse_mode="HTML", reply_markup=smm_all_products_kb())
         except:
-            bot.send_message(uid, "📊 <b>SMM Services</b>",
-                             parse_mode="HTML", reply_markup=smm_cat_kb())
+            bot.send_message(uid, "⚡ <b>Premium Services</b>",
+                             parse_mode="HTML", reply_markup=smm_all_products_kb())
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("smmcat:"))
 def cb_smmcat(call):
