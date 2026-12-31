@@ -1199,6 +1199,12 @@ def handle_text(message, uid, text):
                 STATE[uid] = st
                 _send(uid, "❌ ទម្រង់៖ <code>emoji | ឈ្មោះផលិតផល</code>")
                 return True
+            dup = next((x for x in shop.prods(None, True) if x["name"].strip().lower() == p[1].strip().lower()), None)
+            if dup:
+                _send(uid, "⚠️ ផលិតផល <b>%s</b> មានរួចហើយ (#%d)។ សូមទៅកែ/បន្ថែមកញ្ចប់លើវាជំនួសវិញ ដើម្បីកុំឲ្យស្ទួន។" % (_esc(dup["name"]), dup["id"]),
+                      _kb([[("👉 " + _esc(dup["name"]), "ds:a:p:%d" % dup["id"])],
+                           [("➕ បង្កើតថ្មីទៀត (ស្ទួនចេតនា)", "ds:a:addp:%d" % st["cat"])]]))
+                return True
             shop.add("products", cat=st["cat"], emoji=p[0], name=p[1], sort=99)
             _send(uid, *adm_products_flat())
         elif a == "addpl":
