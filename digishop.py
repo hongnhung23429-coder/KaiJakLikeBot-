@@ -410,6 +410,30 @@ class Shop:
             self.save()
             return True
 
+    def delete_plan(self, plid):
+        with self.lock:
+            plid = int(plid)
+            pl = self._find("plans", plid)
+            if not pl:
+                return None
+            self.d["plans"] = [p for p in self.d["plans"] if p["id"] != plid]
+            self.d["stock"] = [s for s in self.d["stock"] if s["plan"] != plid]
+            self.save()
+            return pl
+
+    def delete_product(self, pid):
+        with self.lock:
+            pid = int(pid)
+            p = self._find("products", pid)
+            if not p:
+                return None
+            plan_ids = [pl["id"] for pl in self.d["plans"] if pl["prod"] == pid]
+            self.d["products"] = [x for x in self.d["products"] if x["id"] != pid]
+            self.d["plans"] = [pl for pl in self.d["plans"] if pl["prod"] != pid]
+            self.d["stock"] = [s for s in self.d["stock"] if s["plan"] not in plan_ids]
+            self.save()
+            return p
+
     def toggle(self, key, _id):
         with self.lock:
             x = self._find(key, _id)
@@ -831,7 +855,8 @@ def adm_products_flat():
             oos = "" if shop.stock_count(pl["id"]) > 0 else " ❌"
             rows.append([("%s %s · %s · $%.2f · 📦%d%s%s" % (
                 p["emoji"], p["name"], pl["name_kh"], pl["price"], shop.stock_count(pl["id"]), flag, oos),
-                "ds:a:pl:%d" % pl["id"])])
+                "ds:a:pl:%d" % pl["id"]),
+                ("🗑️", "ds:a:delpl:%d" % pl["id"])])
     rows.append([("➕ បន្ថែម ប្រភេទ/ផលិតផល/កញ្ចប់", "ds:a:cat2")])
     rows.append([("⬅️ Admin", "ds:a:home")])
     txt = "🏷️ <b>ផលិតផល និងតម្លៃ</b>\n\nចុចលើមួយណាដើម្បីកែតម្លៃ/ស្តុក៖"
@@ -870,8 +895,21 @@ def adm_prod(pid):
         rows.append([("💎 #%d %s · $%.2f%s" % (pl["id"], pl["name_kh"], pl["price"], flag), "ds:a:pl:%d" % pl["id"])])
     rows.append([("➕ បន្ថែមកញ្ចប់", "ds:a:addpl:%d" % pid)])
     rows.append([("🚫 បិទផលិតផល" if p.get("active", True) else "🟢 បើកផលិតផល", "ds:a:tp:%d" % pid)])
+    rows.append([("🗑️ លុបផលិតផលនេះ", "ds:a:delp:%d" % pid)])
     rows.append([("⬅️ ត្រឡប់", "ds:a:c:%d" % p["cat"])])
     return "\n".join(lines), _kb(rows)
+
+
+def adm_del_prod_confirm(pid):
+    p = shop.prod(pid)
+    if not p:
+        return adm_cats()
+    n = len(shop.plans(pid, True))
+    txt = ("⚠️ <b>លុបផលិតផល %s</b>\n\nផលិតផលនេះមានកញ្ចប់ %d ហើយស្តុកដែលនៅសល់ទាំងអស់នឹងត្រូវលុបរួមផងដែរ។\n"
+           "ប្រវត្តិការបញ្ជាទិញចាស់មិនរងផលប៉ះពាល់ទេ។\n\n<b>លុបមិនអាចត្រឡប់វិញបានទេ។ ប្រាកដទេ?</b>" % (_esc(p["name"]), n))
+    rows = [[("✅ បាទ/ចាស លុបចោល", "ds:a:delp2:%d" % pid, "danger")],
+            [("⬅️ ទេ ត្រឡប់", "ds:a:p:%d" % pid)]]
+    return txt, _kb(rows)
 
 
 def adm_plan(plid):
@@ -886,7 +924,19 @@ def adm_plan(plid):
     rows = [[("💵 កែតម្លៃ", "ds:a:price:%d" % plid), ("✏️ កែឈ្មោះ", "ds:a:ren:%d" % plid)],
             [("➕ បន្ថែមស្តុក", "ds:a:as:%d" % plid), ("👀 មើលស្តុក", "ds:a:vs:%d" % plid)],
             [("🚫 បិទកញ្ចប់" if pl.get("active", True) else "🟢 បើកកញ្ចប់", "ds:a:tpl:%d" % plid)],
+            [("🗑️ លុបកញ្ចប់នេះ", "ds:a:delpl:%d" % plid)],
             [("⬅️ ត្រឡប់", "ds:a:p:%d" % pl["prod"])]]
+    return txt, _kb(rows)
+
+
+def adm_del_plan_confirm(plid):
+    pl = shop.plan(plid)
+    if not pl:
+        return adm_cats()
+    txt = ("⚠️ <b>លុបកញ្ចប់ %s</b>\n\nស្តុកដែលនៅសល់ក្នុងកញ្ចប់នេះនឹងត្រូវលុបផងដែរ។\nប្រវត្តិការបញ្ជាទិញចាស់មិនរងផលប៉ះពាល់ទេ។\n\n"
+           "<b>លុបមិនអាចត្រឡប់វិញបានទេ។ ប្រាកដទេ?</b>" % _esc(pl["name_kh"]))
+    rows = [[("✅ បាទ/ចាស លុបចោល", "ds:a:delpl2:%d" % plid, "danger")],
+            [("⬅️ ទេ ត្រឡប់", "ds:a:pl:%d" % plid)]]
     return txt, _kb(rows)
 
 
@@ -1305,6 +1355,18 @@ def _admin_cb(call, uid, parts):
         shop.toggle("products", arg); _edit(call, *adm_prod(arg))
     elif sub == "tpl":
         shop.toggle("plans", arg); _edit(call, *adm_plan(arg))
+    elif sub == "delp":
+        _edit(call, *adm_del_prod_confirm(arg))
+    elif sub == "delp2":
+        p = shop.delete_product(arg)
+        _edit(call, "🗑️ " + _t(uid, "បានលុបផលិតផល %s" % _esc(p["name"]) if p else "មិនឃើញផលិតផល", "Deleted %s" % _esc(p["name"]) if p else "Product not found"),
+              _kb([[("🏷️ ផលិតផល និងតម្លៃ", "ds:a:cat")]]))
+    elif sub == "delpl":
+        _edit(call, *adm_del_plan_confirm(arg))
+    elif sub == "delpl2":
+        pl = shop.delete_plan(arg)
+        _edit(call, "🗑️ " + _t(uid, "បានលុបកញ្ចប់ %s" % _esc(pl["name_kh"]) if pl else "មិនឃើញកញ្ចប់", "Deleted %s" % _esc(pl["name_kh"]) if pl else "Plan not found"),
+              _kb([[("🏷️ ផលិតផល និងតម្លៃ", "ds:a:cat")]]))
     elif sub == "addc":
         STATE[uid] = {"a": "addc"}; _send(chat, "➕ <code>emoji | ឈ្មោះខ្មែរ | English</code>")
     elif sub == "addp":
