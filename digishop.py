@@ -652,10 +652,8 @@ def home(uid):
     rows.append([("📋 " + _t(uid, "ប្រវត្តិ Premium", "Premium History"), "ds:my")])
     txt = _t(uid,
              "🛍️ <b>Premium Account</b>\n━━━━━━━━━━━━━━━━━━\n"
-             "🎬 Netflix · ✂️ CapCut Pro · ▶️ YouTube Premium\n🎨 Canva Pro · 💚 Spotify · 🤖 ChatGPT Plus\n\n"
              "👛 បង់ដោយ Balance របស់អ្នក ឬ KHQR\n⚡ ទទួលគណនីភ្លាមៗ · 🛡️ មានការធានា\n\n👇 ជ្រើសរើសផលិតផល៖",
              "🛍️ <b>Premium Account</b>\n━━━━━━━━━━━━━━━━━━\n"
-             "🎬 Netflix · ✂️ CapCut Pro · ▶️ YouTube Premium\n🎨 Canva Pro · 💚 Spotify · 🤖 ChatGPT Plus\n\n"
              "👛 Pay with your Balance or KHQR\n⚡ Instant delivery · 🛡️ Warranty\n\n👇 Choose a product:")
     if not prods:
         txt += _t(uid, "\n😢 មិនទាន់មានផលិតផលទេ", "\n😢 No products yet")
